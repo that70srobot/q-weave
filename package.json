@@ -1,0 +1,36 @@
+{
+  "name": "q-weave",
+  "version": "0.3.2",
+  "description": "Q Weave — universal post-quantum rolling WireGuard PSK ratchet (perpetual ML-KEM + optional code-based X25519+HQC-128, uniform blind frames, out-of-band TLS 1.3 mTLS, QWEAVE_STATE_V2, least-privilege systemd).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "homepage": "https://superstack.solutions/qweave",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/that70srobot/q-weave.git"
+  },
+  "bin": {
+    "qweave-wg": "./bin/qweave-wg.mjs",
+    "qweave-monitor": "./bin/qweave-monitor.mjs"
+  },
+  "files": [
+    "src/",
+    "bin/",
+    "deploy/",
+    "schemas/",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --no-warnings=ExperimentalWarning --test test/ratchet.test.mjs test/qweave-wg.test.mjs test/setup.test.mjs test/hqc.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.8.1"
+  },
+  "optionalDependencies": {
+    "@oqs/liboqs-js": "0.15.1"
+  }
+}
