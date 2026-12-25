@@ -42,6 +42,8 @@ const CHALLENGE_TTL_MS = 30_000;
 const CACHE_TTL_MS = 30_000;
 const MAX_PENDING_CHALLENGES = 8;
 const MAX_DECOY_SALTS = 512;
+const MAX_SEEN_RESYNC_NONCES = 256;
+const LARGE_WIRE_FRAME_BYTES = 24576;
 
 export function asUint8View(buf) {
   if (!ArrayBuffer.isView(buf)) {
@@ -693,9 +695,18 @@ function decryptPaddedFrame(
 }
 
 function resolveLayerBPool({ layerBProvider, layerBPool, enableLayerBHopping }) {
-  if (Array.isArray(layerBPool) && layerBPool.length > 0) return layerBPool;
-  if (enableLayerBHopping) return [...DEFAULT_LAYER_B_POOL];
-  return [layerBProvider || hybridX25519MlKem1024Provider];
+  const raw = (Array.isArray(layerBPool) && layerBPool.length > 0)
+    ? layerBPool
+    : (enableLayerBHopping ? DEFAULT_LAYER_B_POOL : [layerBProvider || hybridX25519MlKem1024Provider]);
+  const seen = new Set();
+  for (const p of raw) {
+    assertProviderName(p?.name);
+    if (seen.has(p.name)) {
+      throw new Error(`Duplicate Layer B provider name: "${p.name}".`);
+    }
+    seen.add(p.name);
+  }
+  return Object.freeze([...raw]);
 }
 
 function zeroizeChallengeEntry(entry) {
@@ -890,6 +901,7 @@ export class QWeave {
       this.pendingResync = null;
       this._pendingChallenges = new Map();
       this._seenDecoySalts = new Set();
+      this._seenResyncNonces = new Set();
       this._lastAckCache = null;
       this._lastResyncCache = null;
       this._destroyed = false;
@@ -947,6 +959,21 @@ export class QWeave {
       zeroizeChallengeEntry(oldest);
       this._pendingChallenges.delete(oldestKey);
     }
+  }
+
+  _defaultFrameBytes() {
+    return this.layerBPool.some((p) => (p.publicKeyBytes || 0) > 2000 || (p.cipherTextBytes || 0) > 2000)
+      ? LARGE_WIRE_FRAME_BYTES
+      : DEFAULT_WIRE_FRAME_BYTES;
+  }
+
+  _rememberResyncNonce(nonceB64) {
+    if (this._seenResyncNonces.has(nonceB64)) return;
+    while (this._seenResyncNonces.size >= MAX_SEEN_RESYNC_NONCES) {
+      const oldest = this._seenResyncNonces.values().next().value;
+      this._seenResyncNonces.delete(oldest);
+    }
+    this._seenResyncNonces.add(nonceB64);
   }
 
   _resetReplayCaches() {
@@ -1173,6 +1200,7 @@ export class QWeave {
 
       if (onBeforeCommit) {
         onBeforeCommit(nextPsk.toString('base64'));
+        this._assertAlive();
       }
       if (abortLocalPending) {
         this.abortPendingProposal();
@@ -1263,6 +1291,7 @@ export class QWeave {
 
     if (onBeforeCommit) {
       onBeforeCommit(p.nextPsk.toString('base64'));
+      this._assertAlive();
     }
 
     const oldSecret = this.layerSecrets[p.layer];
@@ -1291,6 +1320,7 @@ export class QWeave {
     this._lastAckCache = null;
     this._lastResyncCache = null;
     this._resetReplayCaches();
+    this._seenResyncNonces.clear();
 
     zeroize(oldSecret);
     zeroize(oldChain);
@@ -1309,27 +1339,27 @@ export class QWeave {
 
   // ---- Salted Fixed-Size AEAD Framing (Normal, Decoy, Resync) ----
 
-  sealControlEnvelope(msgObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES, chainKey = this.chainState, dirTag = 'propose' } = {}) {
+  sealControlEnvelope(msgObj, { frameBytes = this._defaultFrameBytes(), chainKey = this.chainState, dirTag = 'propose' } = {}) {
     this._assertAlive();
     return encryptPaddedFrame(msgObj, chainKey, 'ratchet-frame-key', sessionScope(this.sessionId, this.generation), frameBytes, dirTag);
   }
 
-  openControlEnvelope(frameObj, { chainKey = this.chainState, expectedFrameBytes = DEFAULT_WIRE_FRAME_BYTES, dirTag = 'propose' } = {}) {
+  openControlEnvelope(frameObj, { chainKey = this.chainState, expectedFrameBytes = this._defaultFrameBytes(), dirTag = 'propose' } = {}) {
     this._assertAlive();
     return decryptPaddedFrame(frameObj, chainKey, 'ratchet-frame-key', sessionScope(this.sessionId, this.generation), { expectedFrameBytes, dirTag });
   }
 
-  sealResyncFrame(msgObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES, dirTag = 'resync-init' } = {}) {
+  sealResyncFrame(msgObj, { frameBytes = this._defaultFrameBytes(), dirTag = 'resync-init' } = {}) {
     this._assertAlive();
     return encryptPaddedFrame(msgObj, this._rootSeed, 'resync-frame-key', this.sessionId, frameBytes, dirTag);
   }
 
-  openResyncFrame(frameObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES, dirTag = 'resync-init' } = {}) {
+  openResyncFrame(frameObj, { frameBytes = this._defaultFrameBytes(), dirTag = 'resync-init' } = {}) {
     this._assertAlive();
     return decryptPaddedFrame(frameObj, this._rootSeed, 'resync-frame-key', this.sessionId, { expectedFrameBytes: frameBytes, dirTag });
   }
 
-  proposeSealed(layer, { algSuite = null, frameBytes = DEFAULT_WIRE_FRAME_BYTES } = {}) {
+  proposeSealed(layer, { algSuite = null, frameBytes = this._defaultFrameBytes() } = {}) {
     this._assertAlive();
     const proposal = this.proposeRotation(layer, { algSuite });
     try {
@@ -1340,7 +1370,7 @@ export class QWeave {
     }
   }
 
-  acceptSealed(frameObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES, onBeforeCommit = null, includePsk = true } = {}) {
+  acceptSealed(frameObj, { frameBytes = this._defaultFrameBytes(), onBeforeCommit = null, includePsk = true } = {}) {
     this._assertAlive();
     const propHash = sha384Hex(canonicalizeJcs(frameObj));
     if (this._lastAckCache &&
@@ -1385,7 +1415,7 @@ export class QWeave {
     }
   }
 
-  finalizeSealed(ackFrameObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES, onBeforeCommit = null, includePsk = true } = {}) {
+  finalizeSealed(ackFrameObj, { frameBytes = this._defaultFrameBytes(), onBeforeCommit = null, includePsk = true } = {}) {
     this._assertAlive();
     const ack = this.openControlEnvelope(ackFrameObj, {
       chainKey: this.chainState,
@@ -1395,7 +1425,7 @@ export class QWeave {
     return this.finalizeAck(ack, { onBeforeCommit, includePsk });
   }
 
-  createDecoyFrame({ frameBytes = DEFAULT_WIRE_FRAME_BYTES, dirTag = 'decoy-req', nonceB64 = null } = {}) {
+  createDecoyFrame({ frameBytes = this._defaultFrameBytes(), dirTag = 'decoy-req', nonceB64 = null } = {}) {
     this._assertAlive();
     if (dirTag !== 'decoy-req' && dirTag !== 'decoy-resp') {
       throw new Error('Decoy dirTag must be "decoy-req" or "decoy-resp".');
@@ -1410,7 +1440,7 @@ export class QWeave {
     };
   }
 
-  verifyDecoyFrame(frameObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES, dirTag = 'decoy-req', expectedNonceB64 = null } = {}) {
+  verifyDecoyFrame(frameObj, { frameBytes = this._defaultFrameBytes(), dirTag = 'decoy-req', expectedNonceB64 = null } = {}) {
     this._assertAlive();
     if (dirTag !== 'decoy-req' && dirTag !== 'decoy-resp') {
       throw new Error('Decoy dirTag must be "decoy-req" or "decoy-resp".');
@@ -1496,6 +1526,7 @@ export class QWeave {
 
     const payload = {
       session_id: this.sessionId,
+      remote_key_id: this.remotePublicKey.key_id,
       generation: this.generation,
       epoch_a: this.epochA,
       epoch_b: this.epochB,
@@ -1513,6 +1544,7 @@ export class QWeave {
       remote_pub_a_b64: this.remotePubA.toString('base64'),
       local_keys_b: localKeysB,
       remote_pubs_b: remotePubsB,
+      seen_resync_nonces: [...this._seenResyncNonces],
       saved_at: new Date().toISOString()
     };
 
@@ -1591,6 +1623,9 @@ export class QWeave {
       const p = JSON.parse(plaintext.toString('utf8'));
       if (!p || typeof p !== 'object') throw new Error('Invalid state payload.');
       if (p.session_id !== this.sessionId) throw new Error('State payload session_id mismatch.');
+      if (p.remote_key_id !== undefined && p.remote_key_id !== this.remotePublicKey.key_id) {
+        throw new Error('State payload remote_key_id mismatch.');
+      }
       if (p.layer_a_alg !== this.layerAProvider.name) throw new Error('State payload layer_a_alg mismatch.');
       if (!this.layerBMap.has(p.active_layer_b_alg)) {
         throw new Error(`State payload active_layer_b_alg "${p.active_layer_b_alg}" not in allowlist.`);
@@ -1629,6 +1664,15 @@ export class QWeave {
       nextRemotePubA = decodeBase64Strict(p.remote_pub_a_b64, { label: 'state remote_pub_a_b64' });
       validateProviderPubKey(this.layerAProvider, nextRemotePubA, 'state remote_pub_a_b64');
 
+      if (!p.local_keys_b || typeof p.local_keys_b !== 'object' || Array.isArray(p.local_keys_b) ||
+          !p.remote_pubs_b || typeof p.remote_pubs_b !== 'object' || Array.isArray(p.remote_pubs_b)) {
+        throw new Error('Missing Layer B key maps in state payload.');
+      }
+      if (Object.keys(p.local_keys_b).length !== this.layerBMap.size ||
+          Object.keys(p.remote_pubs_b).length !== this.layerBMap.size) {
+        throw new Error('Layer B suite set mismatch in state payload.');
+      }
+
       for (const provider of this.layerBPool) {
         const lEntry = p.local_keys_b?.[provider.name];
         const rEntry = p.remote_pubs_b?.[provider.name];
@@ -1646,12 +1690,24 @@ export class QWeave {
         nextRemotePubsB.set(provider.name, rbPub);
       }
 
+      const nextSeenNonces = new Set();
+      if (Array.isArray(p.seen_resync_nonces)) {
+        for (const n of p.seen_resync_nonces.slice(-MAX_SEEN_RESYNC_NONCES)) {
+          try {
+            const nb = decodeBase64Strict(n, { expectedLen: 32, label: 'state seen_resync_nonce' });
+            zeroize(nb);
+            nextSeenNonces.add(n);
+          } catch {}
+        }
+      }
+
       this.abortPendingProposal();
       this.abortPendingResync();
       this._clearPendingChallenges();
       this._lastAckCache = null;
       this._lastResyncCache = null;
       this._resetReplayCaches();
+      this._seenResyncNonces = nextSeenNonces;
 
       const oldChain = this.chainState;
       const oldA = this.layerSecrets.A;
@@ -1773,10 +1829,15 @@ export class QWeave {
     const layerBProvider = this.layerBMap.get(initMsg.layer_b_alg);
     if (!layerBProvider) throw new Error(`Resync INIT disallowed layer_b_alg: "${initMsg.layer_b_alg}".`);
 
+    const targetGen = Math.max(this.generation, initMsg.initiator_gen) + 1;
+    if (!Number.isSafeInteger(targetGen) || targetGen > MAX_SAFE_GEN || (targetGen - this.generation) > this.maxGenJump) {
+      throw new Error('Resync target generation exceeds safe bounds.');
+    }
+
     const nonceI = decodeBase64Strict(initMsg.nonce_i_b64, { expectedLen: 32, label: 'resync nonce_i_b64' });
     this._evictExpiredChallenges();
-    if (this._pendingChallenges.has(initMsg.nonce_i_b64)) {
-      throw new Error('Duplicate active resync nonce_i.');
+    if (this._pendingChallenges.has(initMsg.nonce_i_b64) || this._seenResyncNonces.has(initMsg.nonce_i_b64)) {
+      throw new Error('Duplicate or replayed resync nonce_i.');
     }
 
     const initPubA = decodeBase64Strict(initMsg.next_pub_a_b64, { label: 'resync INIT next_pub_a_b64' });
@@ -1791,13 +1852,15 @@ export class QWeave {
 
     verifyRatchetMsg(initMsg, this.remotePublicKey, 'RATCHET_RESYNC_INIT', this.localIdentityKey.key_id);
 
+    if (this.pendingResync && !(this.localIdentityKey.key_id < this.remotePublicKey.key_id)) {
+      const err = new Error('Simultaneous resync conflict; keeping local resync.');
+      err.code = 'RESYNC_CONFLICT';
+      throw err;
+    }
+
+    this._rememberResyncNonce(initMsg.nonce_i_b64);
     this._evictExpiredChallenges();
     this._enforceChallengeCapacity();
-
-    const targetGen = Math.max(this.generation, initMsg.initiator_gen) + 1;
-    if (!Number.isSafeInteger(targetGen) || targetGen > MAX_SAFE_GEN || (targetGen - this.generation) > this.maxGenJump) {
-      throw new Error('Resync target generation exceeds safe bounds.');
-    }
 
     const nonceR = crypto.randomBytes(32);
     let resyncKeyA = null;
@@ -2015,6 +2078,7 @@ export class QWeave {
 
     if (onBeforeCommit) {
       onBeforeCommit(prep.nextPsk.toString('base64'));
+      this._assertAlive();
     }
 
     this.abortPendingProposal();
@@ -2022,6 +2086,7 @@ export class QWeave {
     this._lastAckCache = null;
     this._lastResyncCache = null;
     this._resetReplayCaches();
+    this._seenResyncNonces.clear();
 
     const oldA = this.layerSecrets.A;
     const oldB = this.layerSecrets.B;
@@ -2173,8 +2238,15 @@ export class QWeave {
         throw new Error('Resync COMPLETE confirm_mac mismatch.');
       }
 
+      if (this.pendingResync && !(this.localIdentityKey.key_id < this.remotePublicKey.key_id)) {
+        const err = new Error('Simultaneous resync conflict; keeping local resync.');
+        err.code = 'RESYNC_CONFLICT';
+        throw err;
+      }
+
       if (onBeforeCommit) {
         onBeforeCommit(nextPsk.toString('base64'));
+        this._assertAlive();
       }
 
       // Consume active challenge and clear ALL other stale pending challenges
@@ -2257,6 +2329,7 @@ export class QWeave {
     this._lastAckCache = null;
     this._lastResyncCache = null;
     this._resetReplayCaches();
+    this._seenResyncNonces.clear();
     zeroize(this._identitySecBuf);
     zeroize(this._rootSeed);
     zeroize(this.chainState);
@@ -2299,6 +2372,7 @@ export class QWeave {
   }
 
   exportDebugStateForTest() {
+    this._assertAlive();
     if (!this._allowDebugExport) {
       throw new Error('exportDebugStateForTest() is disabled unless allowDebugExportForTest: true.');
     }

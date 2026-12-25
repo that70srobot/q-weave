@@ -7,10 +7,12 @@ Type=oneshot
 TimeoutStartSec=45
 User=qweave-mon
 Group=qweave
-ExecStart=/usr/bin/node --no-warnings=ExperimentalWarning /opt/qweave/bin/qweave-monitor.mjs --local-socket /run/qweave/status.sock --peer https://<peer-oob-host>:<port>/qweave/v1/status --tls-cert /etc/qweave-mon/monitor.crt --tls-key /etc/qweave-mon/monitor.key --tls-ca /etc/qweave-mon/peer-tls.crt --tls-peer-fp <peer-sha256-fingerprint> --ping-host <peer-tunnel-host> --ping-count 3 --max-stale-sec 300 --service qweave-vpn.service --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
+ExecStart=/usr/bin/node --no-warnings=ExperimentalWarning /opt/qweave/bin/qweave-monitor.mjs --local-socket /run/qweave/status.sock --peer https://<peer-oob-host>:<port>/qweave/v1/status --tls-cert /etc/qweave-mon/monitor.crt --tls-key /etc/qweave-mon/monitor.key --tls-ca /etc/qweave-mon/peer-tls.crt --tls-peer-fp <peer-sha256-fingerprint> --ping-host <peer-tunnel-host> --ping-count 3 --max-stale-sec 600 --service qweave-vpn.service --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
 NoNewPrivileges=yes
+RestrictSUIDSGID=yes
 ProtectSystem=strict
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectHome=yes
 InaccessiblePaths=-/etc/qweave -/etc/wireguard
 LogsDirectory=qweave
@@ -21,6 +23,12 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
 LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 LimitCORE=0
 UMask=0027

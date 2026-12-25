@@ -19,7 +19,7 @@ const WG_IFACE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$/;
 const MAX_BODY_BYTES = 65536;
 
 function parseArgs(argv) {
-  const opts = {};
+  const opts = Object.create(null);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
@@ -78,6 +78,9 @@ function finiteNum(val, fallback = 0) {
 function loadTlsOpts(opts, targetUrl = '') {
   const anyTlsFlag = Boolean(opts['tls-cert'] || opts['tls-key'] || opts['tls-ca'] || opts['tls-peer-fp']);
   const isHttps = isHttpsUrl(targetUrl);
+  if (anyTlsFlag && !isHttps) {
+    throw new Error('--tls-* flags cannot be used with a non-https:// URL.');
+  }
   if (!anyTlsFlag && !isHttps) return null;
   if (!opts['tls-cert'] || opts['tls-cert'] === true ||
       !opts['tls-key'] || opts['tls-key'] === true ||
@@ -126,10 +129,13 @@ function fetchStatus(urlStr, timeoutMs = 4000, tlsOpts = null, socketPath = null
     if (isHttps && !tlsOpts) {
       return Promise.resolve({ ok: false, error: 'https requires mTLS pinning' });
     }
+    if (!isHttps && tlsOpts) {
+      return Promise.resolve({ ok: false, error: 'tls options require https' });
+    }
     transport = isHttps ? https : http;
     reqOpts = {
       protocol: url.protocol,
-      hostname: url.hostname,
+      hostname: url.hostname.replace(/^\[|\]$/g, ''),
       port: url.port || (isHttps ? 443 : 80),
       path: `${url.pathname}${url.search}`,
       method: 'GET',
@@ -306,15 +312,15 @@ function readLastSample(logPath) {
   if (typeof logPath !== 'string' || !logPath.trim()) return null;
   let fd = null;
   try {
-    if (!fs.existsSync(logPath)) return null;
-    const st = fs.statSync(logPath);
+    fd = fs.openSync(logPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size === 0) return null;
     const readLen = Math.min(st.size, 16384);
     const start = st.size - readLen;
     const buf = Buffer.alloc(readLen);
-    fd = fs.openSync(logPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-    fs.readSync(fd, buf, 0, readLen, start);
-    const lines = buf.toString('utf8').trim().split('\n').filter(Boolean);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
+    if (bytesRead <= 0) return null;
+    const lines = buf.subarray(0, bytesRead).toString('utf8').trim().split('\n').filter(Boolean);
     if (lines.length === 0) return null;
     return JSON.parse(lines[lines.length - 1]);
   } catch {
@@ -330,16 +336,17 @@ function compactNodeStatus(st) {
   if (!st || st.ok !== true) {
     return { ok: false, error: st?.error || 'unreachable' };
   }
+  const capStr = (v, max) => (typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, max) : null);
   return {
     ok: true,
-    session_id: typeof st.session_id === 'string' ? st.session_id : null,
+    session_id: capStr(st.session_id, 128),
     generation: finiteNum(st.generation, 0),
     tick: finiteNum(st.tick, 0),
     epoch_a: finiteNum(st.epoch_a, 0),
     epoch_b: finiteNum(st.epoch_b, 0),
-    layer_b_alg: typeof st.layer_b_alg === 'string' ? st.layer_b_alg : null,
+    layer_b_alg: capStr(st.layer_b_alg, 64),
     has_active_psk: Boolean(st.has_active_psk),
-    psk_fingerprint: typeof st.psk_fingerprint === 'string' ? st.psk_fingerprint : null,
+    psk_fingerprint: capStr(st.psk_fingerprint, 64),
     pending: Boolean(st.pending),
     pending_resync: Boolean(st.pending_resync),
     pending_challenges: finiteNum(st.pending_challenges, 0),
@@ -352,11 +359,11 @@ function compactNodeStatus(st) {
     decoys_ok: finiteNum(st.decoys_ok, 0),
     rate_limited_count: finiteNum(st.rate_limited_count, 0),
     tls_mtls: st.tls_mtls === true,
-    started_at: typeof st.started_at === 'string' ? st.started_at : null,
-    last_rotation_at: typeof st.last_rotation_at === 'string' ? st.last_rotation_at : null,
-    last_layer: typeof st.last_layer === 'string' ? st.last_layer : null,
-    last_alg_suite: typeof st.last_alg_suite === 'string' ? st.last_alg_suite : null,
-    last_error: typeof st.last_error === 'string' ? st.last_error.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 160) : null,
+    started_at: capStr(st.started_at, 64),
+    last_rotation_at: capStr(st.last_rotation_at, 64),
+    last_layer: capStr(st.last_layer, 32),
+    last_alg_suite: capStr(st.last_alg_suite, 64),
+    last_error: capStr(st.last_error, 160),
     state_loaded: Boolean(st.state_loaded)
   };
 }
@@ -742,11 +749,23 @@ async function main() {
     process.exit(1);
   }
 
+  if (!isHttpsUrl(peerUrl) && !opts['allow-insecure-http']) {
+    throw new Error('--peer must use https:// with mTLS pinning (or pass --allow-insecure-http for testing).');
+  }
   const peerTlsOpts = loadTlsOpts(opts, peerUrl);
-  const localToken = opts['local-token'] && opts['local-token'] !== true
+  if (opts['local-token'] === true) {
+    throw new Error('--local-token requires a 0600 file path.');
+  }
+  const localToken = opts['local-token']
     ? assertPrivateKeyFile(opts['local-token'], '--local-token').trim()
     : null;
-  const maxStaleSec = Number(opts['max-stale-sec'] || 300);
+  if (opts['local-token'] && (!localToken || /[\r\n\0]/.test(localToken))) {
+    throw new Error('--local-token file must contain a non-empty single-line token.');
+  }
+  const maxStaleSec = opts['max-stale-sec'] === undefined ? 600 : Number(opts['max-stale-sec']);
+  if (!Number.isFinite(maxStaleSec) || maxStaleSec <= 0) {
+    throw new Error('--max-stale-sec must be a positive finite number.');
+  }
   const pingCount = Number(opts['ping-count'] || 3);
   const serviceName = opts.service || 'qweave-vpn.service';
   const prevSample = readLastSample(opts.log || null);

@@ -17,9 +17,13 @@ import {
   HQC_128_PUB_BYTES,
   HQC_128_CT_BYTES,
   HQC_WIRE_FRAME_BYTES,
+  isHqcAvailable,
   createHybridX25519Hqc128Provider,
   createDiverseLayerBPool
 } from '../src/hqc.mjs';
+
+const HAS_HQC = await isHqcAvailable();
+const HQC_SKIP = !HAS_HQC && '@oqs/liboqs-js optional dependency not installed';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'qweave-wg.mjs');
@@ -83,7 +87,7 @@ async function stopDaemon(child) {
   });
 }
 
-test('X25519+HQC-128 provider: keygen, encap/decap round-trip, tamper implicit-reject, and canonical validation', async () => {
+test('X25519+HQC-128 provider: keygen, encap/decap round-trip, tamper implicit-reject, and canonical validation', { skip: HQC_SKIP }, async () => {
   const hqc = await createHybridX25519Hqc128Provider();
   try {
     assert.equal(hqc.name, HQC_128_NAME);
@@ -99,18 +103,19 @@ test('X25519+HQC-128 provider: keygen, encap/decap round-trip, tamper implicit-r
     const dec = hqc.decapsulate(enc.cipherText, kp.secretKey);
     assert.deepEqual(dec, enc.sharedSecret);
 
-    // 1-bit ciphertext tamper fails closed (explicit rejection or different transcript-bound secret)
+    // 1-bit ciphertext tamper uses deterministic FO-style implicit rejection
     const badCt = Buffer.from(enc.cipherText);
     badCt[badCt.length - 10] ^= 0x01;
-    let decBad = null;
-    try {
-      decBad = hqc.decapsulate(badCt, kp.secretKey);
-    } catch (err) {
-      assert.match(err.message, /Decapsulation failed/);
-    }
-    if (decBad !== null) {
-      assert.notDeepEqual(decBad, enc.sharedSecret);
-    }
+    const decBad1 = hqc.decapsulate(badCt, kp.secretKey);
+    const decBad2 = hqc.decapsulate(badCt, kp.secretKey);
+    assert.equal(decBad1.length, 32);
+    assert.notDeepEqual(decBad1, enc.sharedSecret);
+    assert.deepEqual(decBad1, decBad2);
+
+    const badCt2 = Buffer.from(enc.cipherText);
+    badCt2[badCt2.length - 11] ^= 0x01;
+    const decBadOther = hqc.decapsulate(badCt2, kp.secretKey);
+    assert.notDeepEqual(decBadOther, decBad1);
 
     // Canonical X25519 low-order point (u = 1) rejected
     const badX = Buffer.from(kp.publicKey);
@@ -127,7 +132,7 @@ test('X25519+HQC-128 provider: keygen, encap/decap round-trip, tamper implicit-r
   }
 });
 
-test('QWeave 4-suite diverse Layer B pool: all suites, 24KB uniform frames, QWEAVE_STATE_V2, and HQC resync', async () => {
+test('QWeave 4-suite diverse Layer B pool: all suites, 24KB uniform frames, QWEAVE_STATE_V2, and HQC resync', { skip: HQC_SKIP }, async () => {
   const diverse = await createDiverseLayerBPool();
   try {
     const idA = generateNodeKeyPair('node:div-a');
@@ -199,7 +204,7 @@ test('QWeave 4-suite diverse Layer B pool: all suites, 24KB uniform frames, QWEA
   }
 });
 
-test('qweave-wg e2e with --with-hqc: setup + live TLS 1.3 mTLS X25519+HQC-128 rotation + doctor', async () => {
+test('qweave-wg e2e with --with-hqc: setup + live TLS 1.3 mTLS X25519+HQC-128 rotation + doctor', { skip: HQC_SKIP }, async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qweave-hqc-e2e-'));
   fs.chmodSync(tmpDir, 0o700);
   const dirA = path.join(tmpDir, 'peer-a');
@@ -249,4 +254,17 @@ test('qweave-wg e2e with --with-hqc: setup + live TLS 1.3 mTLS X25519+HQC-128 ro
     await stopDaemon(procB);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('X25519+HQC-128 fails cleanly with actionable install error when @oqs/liboqs-js is missing', async () => {
+  await assert.rejects(
+    () => createHybridX25519Hqc128Provider({
+      loader: async () => {
+        const err = new Error('Cannot find package \'@oqs/liboqs-js\'');
+        err.code = 'ERR_MODULE_NOT_FOUND';
+        throw err;
+      }
+    }),
+    /optional dependency @oqs\/liboqs-js@0\.15\.1/
+  );
 });

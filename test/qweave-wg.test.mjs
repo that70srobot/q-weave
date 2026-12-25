@@ -9,8 +9,11 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'qweave-wg.mjs');
@@ -453,5 +456,125 @@ test('qweave-wg loopback TCP admin enforces 0600 Bearer token (401) and Content-
   } finally {
     await stopDaemon(proc);
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('qweave-wg startup hardening: rejects colliding sockets, 0660 admin mode, and dangling state_dir symlink', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qweave-start-sec-'));
+  fs.chmodSync(tmpDir, 0o700);
+  try {
+    const dirA = path.join(tmpDir, 'peer-a');
+    const dirB = path.join(tmpDir, 'peer-b');
+    const portA = await getFreePort();
+    const portB = await getFreePort();
+    const rootFile = path.join(tmpDir, 'shared.root');
+    const runCli = (args) => execFileSync(process.execPath, ['--no-warnings=ExperimentalWarning', BIN, ...args], { encoding: 'utf8' });
+    runCli(['setup', 'init', '--dir', dirA, '--signer', 'node:st-a', '--role', 'initiator', '--listen-host', '127.0.0.1', '--listen-port', String(portA)]);
+    runCli(['setup', 'init', '--dir', dirB, '--signer', 'node:st-b', '--role', 'responder', '--listen-host', '127.0.0.1', '--listen-port', String(portB)]);
+    runCli(['setup', 'pair', '--dir', dirA, '--peer-invite', path.join(dirB, 'invite.pub.json'), '--session-id', 'sess-st-sec', '--generate-root-secret', rootFile, '--dry-run']);
+
+    const cfgPath = path.join(dirA, 'daemon.json');
+    const baseCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const expectRunFail = (patch, expectedRe) => {
+      fs.writeFileSync(cfgPath, JSON.stringify({ ...baseCfg, ...patch }, null, 2), { mode: 0o600 });
+      fs.chmodSync(cfgPath, 0o600);
+      assert.throws(
+        () => execFileSync(process.execPath, ['--no-warnings=ExperimentalWarning', BIN, 'run', '--config', cfgPath], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe']
+        }),
+        (err) => err.status === 1 && expectedRe.test(String(err.stderr || ''))
+      );
+    };
+
+    const sameSock = path.join(tmpDir, 'same.sock');
+    expectRunFail({ admin_socket_path: sameSock, status_socket_path: sameSock }, /distinct paths/);
+    expectRunFail({ admin_socket_path: path.join(tmpDir, 'adm.sock'), status_socket_path: path.join(tmpDir, 'st.sock'), admin_socket_mode: '0660' }, /admin_socket_mode/);
+
+    const danglingDir = path.join(tmpDir, 'dangling-state-dir');
+    fs.symlinkSync(path.join(tmpDir, 'nonexistent-target'), danglingDir);
+    expectRunFail({
+      admin_socket_path: path.join(tmpDir, 'adm.sock'),
+      status_socket_path: path.join(tmpDir, 'st.sock'),
+      state_path: path.join(danglingDir, 'ratchet-state.enc.json')
+    }, /state_dir|symlink/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('qweave-monitor hardening: rejects plaintext http peer without flag, rejects http+--tls, caps fields, and handles IPv6 [::1]', async () => {
+  // 1. Plaintext http:// peer rejected without --allow-insecure-http
+  assert.throws(
+    () => execFileSync(process.execPath, [
+      '--no-warnings=ExperimentalWarning', MON_BIN,
+      '--local', 'http://127.0.0.1:1/qweave/v1/status',
+      '--peer', 'http://127.0.0.1:1/qweave/v1/status'
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }),
+    (err) => err.status === 1 && /must use https/i.test(String(err.stderr || ''))
+  );
+
+  // 2. --tls-* flags with http:// peer rejected
+  assert.throws(
+    () => execFileSync(process.execPath, [
+      '--no-warnings=ExperimentalWarning', MON_BIN,
+      '--local', 'http://127.0.0.1:1/qweave/v1/status',
+      '--peer', 'http://127.0.0.1:1/qweave/v1/status',
+      '--allow-insecure-http',
+      '--tls-cert', '/nonexistent'
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }),
+    (err) => err.status === 1 && /cannot be used with a non-https/i.test(String(err.stderr || ''))
+  );
+
+  // 3. IPv6 [::1] URL resolution + compactNodeStatus field capping
+  const srv = http.createServer((_req, res) => {
+    const body = JSON.stringify({
+      ok: true,
+      session_id: 's'.repeat(30000),
+      generation: 1,
+      tick: 2,
+      epoch_a: 2,
+      epoch_b: 1,
+      has_active_psk: true,
+      psk_fingerprint: 'sha384:abcdef1234567890…',
+      tls_mtls: true,
+      started_at: new Date().toISOString(),
+      last_rotation_at: new Date().toISOString()
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    res.end(body);
+  });
+
+  let boundV6 = false;
+  try {
+    await new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(0, '::1', () => {
+        boundV6 = true;
+        resolve();
+      });
+    });
+  } catch {
+    // IPv6 loopback unavailable in this environment
+  }
+
+  if (boundV6) {
+    try {
+      const port = srv.address().port;
+      const { stdout: out } = await execFileAsync(process.execPath, [
+        '--no-warnings=ExperimentalWarning', MON_BIN,
+        '--local', `http://[::1]:${port}/qweave/v1/status`,
+        '--peer', `http://[::1]:${port}/qweave/v1/status`,
+        '--allow-insecure-http'
+      ], { encoding: 'utf8' });
+      const sample = JSON.parse(out);
+      assert.equal(sample.ok, true);
+      assert.equal(sample.local.ok, true);
+      assert.equal(sample.peer.ok, true);
+      assert.equal(sample.local.session_id.length, 128);
+      assert.equal(sample.peer.session_id.length, 128);
+    } finally {
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
   }
 });

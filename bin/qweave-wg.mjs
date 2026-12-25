@@ -708,16 +708,39 @@ async function handleRun(opts) {
   if (!Number.isInteger(maxQueue) || maxQueue < 1) {
     throw new Error('cfg.max_queue_depth must be an integer >= 1.');
   }
-  const responseFloorMs = cfg.response_floor_ms === undefined ? 120 : Number(cfg.response_floor_ms);
-  if (!Number.isFinite(responseFloorMs) || responseFloorMs < 0 || responseFloorMs > 5000) {
-    throw new Error('cfg.response_floor_ms must be a finite number between 0 and 5000.');
-  }
 
-  // Admin & read-only status transport validation BEFORE binding peer listener
+  // Admin & read-only status transport validation BEFORE binding any listener
   const adminSocketPath = cfg.admin_socket_path || null;
   const statusSocketPath = cfg.status_socket_path || null;
+  if (adminSocketPath && statusSocketPath && path.resolve(adminSocketPath) === path.resolve(statusSocketPath)) {
+    throw new Error('admin_socket_path and status_socket_path must be distinct paths.');
+  }
   const adminSocketMode = parseSocketMode(cfg.admin_socket_mode, 0o600, 'admin_socket_mode');
+  if ((adminSocketMode & 0o077) !== 0) {
+    throw new Error('admin_socket_mode must not grant group or world permissions (require 0600).');
+  }
   const statusSocketMode = parseSocketMode(cfg.status_socket_mode, 0o660, 'status_socket_mode');
+
+  // Initiator scheduler parameter validation BEFORE binding any listener
+  let meanEventSec = 55;
+  let minEventSec = 15;
+  let maxEventSec = 180;
+  let decoyEnabled = true;
+  if (cfg.role === 'initiator') {
+    meanEventSec = cfg.mean_event_sec === undefined ? 55 : Number(cfg.mean_event_sec);
+    if (!Number.isFinite(meanEventSec) || meanEventSec < 0.5 || meanEventSec > 86400) {
+      throw new Error('cfg.mean_event_sec must be a finite number between 0.5 and 86400.');
+    }
+    minEventSec = cfg.min_event_sec === undefined ? Math.min(15, meanEventSec * 0.3) : Number(cfg.min_event_sec);
+    if (!Number.isFinite(minEventSec) || minEventSec < 0.2 || minEventSec > 86400) {
+      throw new Error('cfg.min_event_sec must be a finite number between 0.2 and 86400.');
+    }
+    maxEventSec = cfg.max_event_sec === undefined ? Math.max(180, meanEventSec * 3) : Number(cfg.max_event_sec);
+    if (!Number.isFinite(maxEventSec) || maxEventSec < minEventSec || maxEventSec > 86400) {
+      throw new Error('cfg.max_event_sec must be a finite number >= min_event_sec.');
+    }
+    decoyEnabled = cfg.decoy_enabled !== false;
+  }
   const adminListenPort = cfg.admin_listen_port != null ? Number(cfg.admin_listen_port) : null;
   const adminListenHost = cfg.admin_listen_host || '127.0.0.1';
   let adminTokenBuf = null;
@@ -750,6 +773,11 @@ async function handleRun(opts) {
   const frameBytes = Number(cfg.frame_bytes || minFrameBytes);
   if (!Number.isInteger(frameBytes) || frameBytes < minFrameBytes || frameBytes > 45000) {
     throw new Error(`cfg.frame_bytes must be an integer between ${minFrameBytes} and 45000.`);
+  }
+  const defaultResponseFloorMs = enableHqc ? 220 : 120;
+  const responseFloorMs = cfg.response_floor_ms === undefined ? defaultResponseFloorMs : Number(cfg.response_floor_ms);
+  if (!Number.isFinite(responseFloorMs) || responseFloorMs < 0 || responseFloorMs > 5000) {
+    throw new Error('cfg.response_floor_ms must be a finite number between 0 and 5000.');
   }
 
   if (!cfg.root_secret_b64 && !cfg.allow_unsafe_zero_root_for_test) {
@@ -812,13 +840,26 @@ async function handleRun(opts) {
     : (cfg.state_path || defaultStatePath);
 
   if (!cfg.dry_run) {
-    sweepStaleFiles(cfg.psk_dir || '/etc/wireguard/qweave-psk', `.qweave-psk-${cfg.wg_interface}-`, {
+    const pskDir = cfg.psk_dir || '/etc/wireguard/qweave-psk';
+    assertPrivateDir(pskDir, 'psk_dir');
+    sweepStaleFiles(pskDir, `.qweave-psk-${cfg.wg_interface}-`, {
       checkPid: true,
       zeroFirst: true
     });
   }
   if (statePath) {
-    sweepStaleFiles(path.dirname(path.resolve(statePath)), `${path.basename(statePath)}.tmp-`, {
+    const stateDir = path.dirname(path.resolve(statePath));
+    let stateDirExists = false;
+    try {
+      fs.lstatSync(stateDir);
+      stateDirExists = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (stateDirExists) {
+      assertPrivateDir(stateDir, 'state_dir');
+    }
+    sweepStaleFiles(stateDir, `${path.basename(statePath)}.tmp-`, {
       checkPid: true
     });
   } else {
@@ -851,7 +892,19 @@ async function handleRun(opts) {
   // Separate state_dir/file permission checks (fail-closed!) from corrupt-envelope quarantine
   // and from WireGuard PSK apply (NEVER quarantine valid state!).
   let restoredPsk = null;
-  if (statePath && fs.existsSync(statePath)) {
+  let stateFileExists = false;
+  if (statePath) {
+    try {
+      const stateSt = fs.lstatSync(statePath);
+      if (stateSt.isSymbolicLink()) {
+        throw new Error('Refusing symlink state_path.');
+      }
+      stateFileExists = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
+  if (statePath && stateFileExists) {
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
     assertPrivateDir(path.dirname(path.resolve(statePath)), 'state_dir');
     let fd = fs.openSync(statePath, flags);
@@ -992,7 +1045,7 @@ async function handleRun(opts) {
             const sc = tryOpenSignal(compResp.data.frame);
             if (sc === 'BUSY') {
               lastCompErr = 'resync_complete_busy';
-              await new Promise((r) => setTimeout(r, 400 * attempt));
+              if (attempt < 3) await new Promise((r) => setTimeout(r, 400 * attempt));
               continue;
             }
             if (sc) {
@@ -1278,7 +1331,11 @@ async function handleRun(opts) {
       const initMsg = ratchet.openResyncFrame(frameObj, { frameBytes, dirTag: 'resync-init' });
       const { challenge } = ratchet.handleResyncInit(initMsg);
       return ratchet.sealResyncFrame(challenge, { frameBytes, dirTag: 'resync-challenge' });
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'RESYNC_CONFLICT') {
+        return makeSignalFrame('RESYNC_CONFLICT');
+      }
+    }
 
     // 4. Try framed resync COMPLETE
     try {
@@ -1300,6 +1357,9 @@ async function handleRun(opts) {
       }
       return ratchet.sealResyncFrame({ proto: 'tptp/1.0', type: 'RATCHET_RESYNC_OK' }, { frameBytes, dirTag: 'resync-ok' });
     } catch (err) {
+      if (err?.code === 'RESYNC_CONFLICT') {
+        return makeSignalFrame('RESYNC_CONFLICT');
+      }
       if (err?.code === 'WG_APPLY_FAILED') {
         stats.resyncs_failed += 1;
         stats.last_error = sanitizeErrorText(err.message);
@@ -1315,7 +1375,6 @@ async function handleRun(opts) {
   }
 
   const peerHandler = async (req, res) => {
-    const startMono = performance.now();
     try {
       const role = classifyClientCert(req);
       if (!role) {
@@ -1340,10 +1399,12 @@ async function handleRun(opts) {
       }
       if (req.method === 'POST' && urlPath === '/qweave/v1/frame') {
         const body = await readJsonBody(req);
+        let startMono = performance.now();
         const frameObj = body?.frame;
         let respFrame;
         try {
           respFrame = await runExclusive(async () => {
+            startMono = performance.now();
             if (res.destroyed || res.writableEnded || stopped) {
               return makeSignalFrame('BUSY');
             }
@@ -1363,21 +1424,8 @@ async function handleRun(opts) {
     }
   };
 
-  const server = tlsMat
-    ? https.createServer({
-      minVersion: 'TLSv1.3',
-      handshakeTimeout: 5000,
-      key: tlsMat.key,
-      cert: tlsMat.cert,
-      ca: tlsMat.monitorCert ? [tlsMat.peerCert, tlsMat.monitorCert] : [tlsMat.peerCert],
-      requestCert: true,
-      rejectUnauthorized: true
-    }, peerHandler)
-    : http.createServer(peerHandler);
-  configureServerTimeouts(server);
-  await listenAsync(server, [listenPort, listenHost]);
-  console.log(`[Q Weave v0.3] ${signerName} (${stats.role}) peer listener ready (mtls=${Boolean(tlsMat)}, frame=${frameBytes}B)`);
-
+  // Bind local Unix admin/status sockets BEFORE opening the peer listener so
+  // process.umask() inside bindUnixSocketSafe never overlaps live peer traffic.
   let adminServer = null;
   const adminHandler = async (req, res) => {
     try {
@@ -1461,6 +1509,21 @@ async function handleRun(opts) {
     console.log(`[Q Weave v0.3] ${signerName} read-only Unix status socket ready (mode=0${statusSocketMode.toString(8)})`);
   }
 
+  const server = tlsMat
+    ? https.createServer({
+      minVersion: 'TLSv1.3',
+      handshakeTimeout: 5000,
+      key: tlsMat.key,
+      cert: tlsMat.cert,
+      ca: tlsMat.monitorCert ? [tlsMat.peerCert, tlsMat.monitorCert] : [tlsMat.peerCert],
+      requestCert: true,
+      rejectUnauthorized: true
+    }, peerHandler)
+    : http.createServer(peerHandler);
+  configureServerTimeouts(server);
+  await listenAsync(server, [listenPort, listenHost]);
+  console.log(`[Q Weave v0.3] ${signerName} (${stats.role}) peer listener ready (mtls=${Boolean(tlsMat)}, frame=${frameBytes}B, floor=${responseFloorMs}ms)`);
+
   let schedulerTimer = null;
   let exitInProgress = false;
 
@@ -1507,19 +1570,7 @@ async function handleRun(opts) {
   process.on('SIGINT', () => { stopAll().catch(() => process.exit(0)); });
 
   if (cfg.role === 'initiator') {
-    const meanEventSec = cfg.mean_event_sec === undefined ? 55 : Number(cfg.mean_event_sec);
-    if (!Number.isFinite(meanEventSec) || meanEventSec < 0.5 || meanEventSec > 86400) {
-      throw new Error('cfg.mean_event_sec must be a finite number between 0.5 and 86400.');
-    }
-    const minEventSec = cfg.min_event_sec === undefined ? Math.min(15, meanEventSec * 0.3) : Number(cfg.min_event_sec);
-    if (!Number.isFinite(minEventSec) || minEventSec < 0.2 || minEventSec > 86400) {
-      throw new Error('cfg.min_event_sec must be a finite number between 0.2 and 86400.');
-    }
-    const maxEventSec = cfg.max_event_sec === undefined ? Math.max(180, meanEventSec * 3) : Number(cfg.max_event_sec);
-    if (!Number.isFinite(maxEventSec) || maxEventSec < minEventSec || maxEventSec > 86400) {
-      throw new Error('cfg.max_event_sec must be a finite number >= min_event_sec.');
-    }
-    const decoyEnabled = cfg.decoy_enabled !== false;
+    let consecutiveDecoys = 0;
 
     const scheduleNext = () => {
       if (stopped) return;
@@ -1528,11 +1579,18 @@ async function handleRun(opts) {
         try {
           if (stopped) return;
           const r = crypto.randomInt(0, 100);
-          if (r < 50) {
+          const forceReal = consecutiveDecoys >= 2;
+          if (forceReal) {
+            consecutiveDecoys = 0;
+            await initiateRotation(r < 50 ? 'A' : 'B');
+          } else if (r < 50) {
+            consecutiveDecoys = 0;
             await initiateRotation('A');
           } else if (r < 70 || !decoyEnabled) {
+            consecutiveDecoys = 0;
             await initiateRotation('B');
           } else {
+            consecutiveDecoys += 1;
             await sendDecoy();
           }
         } catch (err) {

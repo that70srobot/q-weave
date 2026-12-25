@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { generateNodeKeyPair, publicKeyDescriptor } from '../src/crypto.mjs';
-import { canonicalizeJcs } from '../src/jcs.mjs';
+import { canonicalizeJcs, isSha384Prefixed } from '../src/jcs.mjs';
 import { evaluateSample, formatPrometheusMetrics, summarizeLog } from '../bin/qweave-monitor.mjs';
 import {
   QWeave,
@@ -546,7 +546,7 @@ test('3-msg framed PQ resync: deferred commit, confirm_mac, layerBAlg downgrade,
   assert.equal(Buffer.from(initFrame.ct_b64, 'base64').length, DEFAULT_WIRE_FRAME_BYTES);
   const openedInit = peerB.openResyncFrame(initFrame, { dirTag: 'resync-init' });
   const { challenge } = peerB.handleResyncInit(openedInit);
-  assert.throws(() => peerB.handleResyncInit(openedInit), /Duplicate active resync nonce_i/);
+  assert.throws(() => peerB.handleResyncInit(openedInit), /Duplicate or replayed resync nonce_i/);
   assert.equal(peerB.getStateSnapshot().pending_challenges, 1);
 
   assert.throws(
@@ -767,11 +767,157 @@ test('security regressions: self-peer, delimiter sessionId, missing root, non-ca
   // destroy() wipes _identitySecBuf, chainState, layer secrets, and blocks all subsequent operations
   peerA.destroy();
   assert.equal(peerA.getWireGuardPskBase64(), null);
-  assert.ok(peerA.exportDebugStateForTest().chainState.every((b) => b === 0));
+  assert.ok(peerA.chainState.every((b) => b === 0));
   assert.ok(peerA._identitySecBuf.every((b) => b === 0));
+  assert.throws(() => peerA.exportDebugStateForTest(), /destroyed/);
   assert.throws(() => peerA.proposeRotation('A'), /destroyed/);
   assert.throws(() => peerA.createDecoyFrame(), /destroyed/);
   assert.throws(() => peerA.exportSealedState(), /destroyed/);
+});
+
+test('v0.3.3 sentinel 2 regressions: simultaneous resync tie-breaker, resync INIT replay, onBeforeCommit destroy, suite-set state import, pool dedup/freeze', () => {
+  // 1. Strict lowercase sha384 prefix check
+  assert.equal(isSha384Prefixed(`sha384:${'a'.repeat(96)}`), true);
+  assert.equal(isSha384Prefixed(`SHA384:${'a'.repeat(96)}`), false);
+  assert.equal(isSha384Prefixed(`sha384:${'A'.repeat(96)}`), false);
+
+  // 2. Simultaneous resync tie-breaker (lower key_id yields; higher key_id keeps local resync with RESYNC_CONFLICT)
+  const { peerA, peerB, idA } = makePeerPair('sess-resync-tiebreak', { enableLayerBHopping: true, maxGenJump: 10 });
+  const [low, high] = peerA.localIdentityKey.key_id < peerB.localIdentityKey.key_id ? [peerA, peerB] : [peerB, peerA];
+  const lowInit = low.proposeResync();
+  const highInit = high.proposeResync();
+  assert.throws(
+    () => high.handleResyncInit(lowInit),
+    (err) => err.code === 'RESYNC_CONFLICT'
+  );
+  const { challenge: lowCh } = low.handleResyncInit(highInit);
+  const highPrep = high.prepareResyncComplete(lowCh);
+  const lowRes = low.completeResync(highPrep.complete);
+  const highRes = high.commitPreparedResync();
+  assert.equal(highRes.pskBase64, lowRes.pskBase64);
+  assert.equal(low.generation, 1);
+  assert.equal(high.generation, 1);
+
+  // 3. Replaying consumed RATCHET_RESYNC_INIT after completeResync() is rejected and persists across QWEAVE_STATE_V2
+  assert.throws(() => low.handleResyncInit(highInit), /Duplicate or replayed resync nonce_i/);
+  const savedLow = low.exportSealedState();
+  const { peerA: p2A, peerB: p2B } = makePeerPair('sess-resync-tiebreak', { enableLayerBHopping: true });
+  assert.throws(() => p2B.importSealedState(savedLow), /key_id mismatch/);
+  const idLow = low.localIdentityKey.key_id;
+  // Re-create low with same keys via matching pair helper to test persistence of seen_resync_nonces
+  const restoredLow = new QWeave({
+    sessionId: 'sess-resync-tiebreak',
+    localIdentityKey: { ...low.localIdentityKey, secret_key_b64: low._identitySecBuf.toString('base64') },
+    remotePublicKey: low.remotePublicKey,
+    localBootstrapKeys: {
+      A: low.localKeyA,
+      B_map: Object.fromEntries([...low.localKeysB.entries()].map(([k, v]) => [k, v]))
+    },
+    remoteLayerAPub: low.remotePubA,
+    remoteLayerBPubMap: Object.fromEntries([...low.remotePubsB.entries()].map(([k, v]) => [k, v])),
+    initialRootSecret: low._rootSeed,
+    enableLayerBHopping: true
+  });
+  assert.equal(restoredLow.localIdentityKey.key_id, idLow);
+  restoredLow.importSealedState(savedLow);
+  assert.throws(() => restoredLow.handleResyncInit(highInit), /Duplicate or replayed resync nonce_i/);
+
+  // 4. Out-of-bounds initiator_gen fails BEFORE evicting 8 valid pending challenges
+  const validNonces = [];
+  for (let i = 0; i < 8; i++) {
+    const im = high.proposeResync();
+    validNonces.push(im.nonce_i_b64);
+    low.handleResyncInit(im);
+  }
+  const farInit = high.proposeResync();
+  const { sig: _fs, ...farBody } = farInit;
+  const highId = high === peerA ? idA : null;
+  if (highId) {
+    const reSignedFar = resignRatchetMessage({ ...farBody, initiator_gen: 50 }, highId);
+    assert.throws(() => low.handleResyncInit(reSignedFar), /safe bounds/);
+  } else {
+    assert.throws(() => low.handleResyncInit({ ...farInit, initiator_gen: 50 }), /safe bounds/);
+  }
+  assert.equal(low._pendingChallenges.has(validNonces[0]), true);
+
+  // 5. Extra suites rejected on QWEAVE_STATE_V2 import (3-suite state -> 1-suite instance matching active_layer_b_alg)
+  const activeProv = low.layerBMap.get(low.activeLayerBAlg);
+  const singleLow = new QWeave({
+    sessionId: 'sess-resync-tiebreak',
+    localIdentityKey: { ...low.localIdentityKey, secret_key_b64: low._identitySecBuf.toString('base64') },
+    remotePublicKey: low.remotePublicKey,
+    localBootstrapKeys: {
+      A: low.localKeyA,
+      B: low.localKeysB.get(activeProv.name)
+    },
+    remoteLayerAPub: low.remotePubA,
+    remoteLayerBPub: low.remotePubsB.get(activeProv.name),
+    initialRootSecret: low._rootSeed,
+    layerBProvider: activeProv
+  });
+  assert.throws(() => singleLow.importSealedState(savedLow), /suite set mismatch/);
+
+  // 6. Duplicate providers rejected and caller-supplied layerBPool defensively frozen
+  const idX = generateNodeKeyPair('node:dup-x');
+  const idY = generateNodeKeyPair('node:dup-y');
+  const bootX = QWeave.createBootstrapKeys({ layerBPool: [mlKem768Provider] });
+  const bootY = QWeave.createBootstrapKeys({ layerBPool: [mlKem768Provider] });
+  const rootXY = crypto.randomBytes(48);
+  assert.throws(() => new QWeave({
+    sessionId: 'sess-dup-pool',
+    localIdentityKey: idX,
+    remotePublicKey: publicKeyDescriptor(idY),
+    localBootstrapKeys: bootX,
+    remoteLayerAPub: bootY.A.publicKey,
+    remoteLayerBPubMap: { [mlKem768Provider.name]: bootY.B_map[mlKem768Provider.name].publicKey },
+    layerBPool: [mlKem768Provider, mlKem768Provider],
+    initialRootSecret: rootXY
+  }), /Duplicate Layer B provider/);
+  const callerPool = [mlKem768Provider];
+  const frozenInst = new QWeave({
+    sessionId: 'sess-freeze-pool',
+    localIdentityKey: idX,
+    remotePublicKey: publicKeyDescriptor(idY),
+    localBootstrapKeys: bootX,
+    remoteLayerAPub: bootY.A.publicKey,
+    remoteLayerBPubMap: { [mlKem768Provider.name]: bootY.B_map[mlKem768Provider.name].publicKey },
+    layerBPool: callerPool,
+    initialRootSecret: rootXY
+  });
+  callerPool.push(mlKem1024Provider);
+  assert.equal(frozenInst.layerBPool.length, 1);
+  assert.equal(Object.isFrozen(frozenInst.layerBPool), true);
+
+  // 7. destroy() inside onBeforeCommit throws /destroyed/ across all 4 commit paths
+  for (const mode of ['accept', 'finalize', 'complete', 'commitPrepared']) {
+    const p = makePeerPair(`sess-destroy-${mode}`, { enableLayerBHopping: true });
+    if (mode === 'accept') {
+      const prop = p.peerA.proposeRotation('A');
+      assert.throws(() => p.peerB.acceptProposal(prop, { onBeforeCommit: () => p.peerB.destroy() }), /destroyed/);
+      assert.equal(p.peerB.tick, 0);
+      assert.equal(p.peerB.getWireGuardPskBase64(), null);
+    } else if (mode === 'finalize') {
+      const prop = p.peerA.proposeRotation('A');
+      const { ack } = p.peerB.acceptProposal(prop);
+      assert.throws(() => p.peerA.finalizeAck(ack, { onBeforeCommit: () => p.peerA.destroy() }), /destroyed/);
+      assert.equal(p.peerA.tick, 0);
+      assert.equal(p.peerA.getWireGuardPskBase64(), null);
+    } else if (mode === 'complete') {
+      const init = p.peerA.proposeResync();
+      const { challenge } = p.peerB.handleResyncInit(init);
+      const prep = p.peerA.prepareResyncComplete(challenge);
+      assert.throws(() => p.peerB.completeResync(prep.complete, { onBeforeCommit: () => p.peerB.destroy() }), /destroyed/);
+      assert.equal(p.peerB.generation, 0);
+      assert.equal(p.peerB.getWireGuardPskBase64(), null);
+    } else {
+      const init = p.peerA.proposeResync();
+      const { challenge } = p.peerB.handleResyncInit(init);
+      p.peerA.prepareResyncComplete(challenge);
+      assert.throws(() => p.peerA.commitPreparedResync({ onBeforeCommit: () => p.peerA.destroy() }), /destroyed/);
+      assert.equal(p.peerA.generation, 0);
+      assert.equal(p.peerA.getWireGuardPskBase64(), null);
+    }
+  }
 });
 
 test('qweave-monitor v0.3 alerts: delta-based errors, NO_MTLS, SESSION/LAYER_B mismatch, started_at, and missing ts', () => {

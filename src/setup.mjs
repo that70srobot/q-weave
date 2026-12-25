@@ -22,7 +22,7 @@ const INVITE_TYPE = 'QWEAVE_PUBLIC_INVITE_V1';
 
 function parseSubArgs(argv) {
   const sub = argv[0] || '';
-  const opts = {};
+  const opts = Object.create(null);
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
@@ -44,12 +44,98 @@ function normalizeFp(fp) {
   return fp.trim().replace(/^sha-?256:/i, '').toUpperCase().replace(/[^0-9A-F]/g, '');
 }
 
+function formatColonFp(fp, label = 'fingerprint256') {
+  const hex = normalizeFp(fp);
+  if (hex.length !== 64) {
+    throw new Error(`Invalid ${label}: expected 64 hex chars.`);
+  }
+  return hex.match(/.{2}/g).join(':');
+}
+
 function assertValidHost(host, label = 'host') {
   const s = String(host || '').trim();
-  if (!s || (!net.isIP(s) && !HOSTNAME_RE.test(s))) {
-    throw new Error(`Invalid ${label}: "${s}". Must be an IPv4/IPv6 literal or DNS hostname.`);
+  if (!s || /[%\\\s\x00-\x1f\x7f]/.test(s) || (!net.isIP(s) && !HOSTNAME_RE.test(s))) {
+    throw new Error(`Invalid ${label}: "${s}". Must be an IPv4/IPv6 literal (no zone ID) or DNS hostname.`);
   }
   return s;
+}
+
+function normalizeHttpsPeerUrl(rawUrl, label = 'peer_url') {
+  if (typeof rawUrl !== 'string' || !rawUrl) {
+    throw new Error(`Invalid ${label}: must be a non-empty https:// URL.`);
+  }
+  if (/[\x00-\x1f\x7f\s%]/.test(rawUrl)) {
+    throw new Error(`Invalid ${label}: must not contain whitespace, control characters, or "%".`);
+  }
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid ${label}: malformed URL.`);
+  }
+  if (u.protocol !== 'https:') {
+    throw new Error(`${label} must use https:// for TLS 1.3 mTLS.`);
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    throw new Error(`Invalid ${label}: credentials, query strings, and fragments are forbidden.`);
+  }
+  assertValidHost(u.hostname.replace(/^\[|\]$/g, ''), label);
+  const normalized = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+  if (/[\x00-\x1f\x7f\s%]/.test(normalized)) {
+    throw new Error(`Invalid ${label}: normalized URL contains forbidden characters.`);
+  }
+  return normalized;
+}
+
+const SAFE_SYSTEMD_PATH_RE = /^\/[A-Za-z0-9._/@+~-]+$/;
+const PROTECTED_SYSTEM_DIRS = new Set([
+  '/',
+  '/etc',
+  '/var',
+  '/var/lib',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/boot',
+  '/root',
+  '/home',
+  '/tmp',
+  '/run',
+  '/etc/wireguard',
+  '/etc/systemd',
+  '/etc/systemd/system'
+]);
+
+function assertSafeSystemdPath(p, label = 'path') {
+  const resolved = path.resolve(String(p || ''));
+  if (!SAFE_SYSTEMD_PATH_RE.test(resolved)) {
+    throw new Error(`Unsafe ${label} for systemd unit: "${resolved}".`);
+  }
+  return resolved;
+}
+
+function assertSafeManagedDir(p, label = 'directory') {
+  const resolved = assertSafeSystemdPath(p, label);
+  if (PROTECTED_SYSTEM_DIRS.has(resolved)) {
+    throw new Error(`Refusing to manage protected system ${label}: "${resolved}".`);
+  }
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing to manage symlink or non-directory ${label}: "${resolved}".`);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  return resolved;
+}
+
+function resolveOpensslBin() {
+  for (const p of ['/usr/bin/openssl', '/opt/homebrew/bin/openssl', '/usr/local/bin/openssl']) {
+    if (fs.existsSync(p)) return p;
+  }
+  return 'openssl';
 }
 
 function assertValidPort(raw, label = 'port') {
@@ -117,10 +203,10 @@ function writeFileSafe(filePath, content, { mode = 0o644, force = false } = {}) 
     while (offset < buf.length) {
       offset += fs.writeSync(fd, buf, offset, buf.length - offset);
     }
+    fs.fchmodSync(fd, mode);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     closed = true;
-    fs.chmodSync(tmp, mode);
     if (force) {
       fs.renameSync(tmp, resolved);
     }
@@ -184,17 +270,31 @@ function checkPrivateFileNonThrowing(filePath, label) {
 }
 
 export function certFingerprint256(pem) {
+  if (typeof pem !== 'string') {
+    throw new Error('Certificate PEM must be a string.');
+  }
+  const beginCount = (pem.match(/-----BEGIN CERTIFICATE-----/g) || []).length;
+  const endCount = (pem.match(/-----END CERTIFICATE-----/g) || []).length;
+  const allBeginCount = (pem.match(/-----BEGIN /g) || []).length;
+  if (beginCount !== 1 || endCount !== 1 || allBeginCount !== 1) {
+    throw new Error('Certificate PEM must contain exactly one CERTIFICATE block (multi-PEM rejected).');
+  }
   const x = new crypto.X509Certificate(pem);
+  const now = Date.now();
+  const validFromMs = Date.parse(x.validFrom);
   const validToMs = Date.parse(x.validTo);
+  const notYetValid = Number.isFinite(validFromMs) ? validFromMs > now : false;
   const daysRemaining = Number.isFinite(validToMs)
-    ? Math.floor((validToMs - Date.now()) / 86_400_000)
+    ? Math.floor((validToMs - now) / 86_400_000)
     : null;
   return {
     fingerprint256: x.fingerprint256,
     validFrom: x.validFrom,
     validTo: x.validTo,
     subject: x.subject,
-    daysRemaining
+    notYetValid,
+    daysRemaining,
+    pem: x.toString()
   };
 }
 
@@ -212,8 +312,8 @@ export function generateEcP384Cert({
     throw new Error(`Invalid --days value "${days}" (must be 1..3650).`);
   }
   const safeCn = String(cn || '').trim();
-  if (!safeCn || !SIGNER_RE.test(safeCn)) {
-    throw new Error(`Invalid certificate CN: "${safeCn}".`);
+  if (!safeCn || safeCn.length > 64 || !SIGNER_RE.test(safeCn)) {
+    throw new Error(`Invalid certificate CN: "${safeCn}" (must match SIGNER_RE and be <= 64 chars).`);
   }
   if (!force) {
     if (fs.existsSync(keyPath)) throw new Error(`Refusing to overwrite existing key without --force: ${keyPath}`);
@@ -248,7 +348,7 @@ export function generateEcP384Cert({
     ].join('\n') + '\n';
     fs.writeFileSync(tmpCnf, cnf, { mode: 0o600 });
 
-    execFileSync('openssl', [
+    execFileSync(resolveOpensslBin(), [
       'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-384',
       '-nodes', '-days', String(validDays),
       '-keyout', tmpKey, '-out', tmpCert, '-config', tmpCnf
@@ -313,6 +413,11 @@ export async function setupInit(opts) {
   const monitorDir = path.resolve(opts['monitor-dir'] && opts['monitor-dir'] !== true ? opts['monitor-dir'] : '/etc/qweave-mon');
 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dirStat = fs.lstatSync(dir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Refusing to initialize symlink or non-directory: ${dir}`);
+  }
+  fs.chmodSync(dir, 0o700);
   const secretPath = path.join(dir, 'node.secret.json');
   const pubPath = path.join(dir, 'node.pub.json');
   const tlsKeyPath = path.join(dir, 'tls.key');
@@ -364,7 +469,7 @@ export async function setupInit(opts) {
       days,
       force
     });
-    const tlsCertPem = fs.readFileSync(tlsCertPath, 'utf8');
+    const tlsCertPem = tlsInfo.pem;
 
     let monitorCertPem = null;
     let monitorFp = null;
@@ -381,7 +486,7 @@ export async function setupInit(opts) {
         days,
         force
       });
-      monitorCertPem = fs.readFileSync(monCertPath, 'utf8');
+      monitorCertPem = monInfo.pem;
       monitorFp = monInfo.fingerprint256;
     }
 
@@ -477,9 +582,10 @@ export function setupPair(opts) {
   }
 
   let hasPeerMonitor = false;
+  let peerMonitorInfo = null;
   if (peerInvite.monitor_cert_pem) {
-    const monInfo = certFingerprint256(peerInvite.monitor_cert_pem);
-    if (normalizeFp(monInfo.fingerprint256) !== normalizeFp(peerInvite.monitor_fingerprint256)) {
+    peerMonitorInfo = certFingerprint256(peerInvite.monitor_cert_pem);
+    if (normalizeFp(peerMonitorInfo.fingerprint256) !== normalizeFp(peerInvite.monitor_fingerprint256)) {
       throw new Error('Peer invite monitor_fingerprint256 does NOT match monitor_cert_pem (possible tampering).');
     }
     hasPeerMonitor = true;
@@ -502,18 +608,19 @@ export function setupPair(opts) {
     throw new Error('Valid WireGuard peer public key required (via --wg-peer-pubkey or peer invite wg_pubkey).');
   }
 
-  const peerUrl = opts['peer-url'] && opts['peer-url'] !== true
-    ? String(opts['peer-url']).trim()
+  const rawPeerUrl = opts['peer-url'] && opts['peer-url'] !== true
+    ? String(opts['peer-url'])
     : formatPeerHostUrl(assertValidHost(peerInvite.listen_host, 'peer listen_host'), assertValidPort(peerInvite.listen_port || 9443, 'peer listen_port'));
-  if (new URL(peerUrl).protocol !== 'https:') {
-    throw new Error('peer_url must use https:// for TLS 1.3 mTLS.');
-  }
+  const peerUrl = normalizeHttpsPeerUrl(rawPeerUrl, 'peer_url');
 
   const pskDir = path.resolve(opts['psk-dir'] && opts['psk-dir'] !== true ? opts['psk-dir'] : '/etc/wireguard/qweave-psk');
   const defaultState = dir === '/etc/qweave' ? '/var/lib/qweave/ratchet-state.enc.json' : path.join(dir, 'ratchet-state.enc.json');
   const statePath = opts['state-path'] && opts['state-path'] !== true ? path.resolve(opts['state-path']) : defaultState;
   const adminSocketPath = opts['admin-socket'] && opts['admin-socket'] !== true ? path.resolve(opts['admin-socket']) : '/run/qweave/admin.sock';
   const statusSocketPath = opts['status-socket'] && opts['status-socket'] !== true ? path.resolve(opts['status-socket']) : '/run/qweave/status.sock';
+  if (path.resolve(adminSocketPath) === path.resolve(statusSocketPath)) {
+    throw new Error('admin_socket_path and status_socket_path must be distinct paths.');
+  }
   const responseFloorMs = opts['response-floor-ms'] !== undefined ? Number(opts['response-floor-ms']) : 120;
   const meanEventSec = opts['mean-event-sec'] !== undefined ? Number(opts['mean-event-sec']) : 55;
   if (!Number.isFinite(responseFloorMs) || responseFloorMs < 0 || responseFloorMs > 5000) {
@@ -544,7 +651,7 @@ export function setupPair(opts) {
     const daemonCfgPath = path.join(dir, 'daemon.json');
 
     writeFileSafe(peerPubPath, JSON.stringify(peerInvite.node_public, null, 2) + '\n', { mode: 0o644, force });
-    writeFileSafe(peerTlsCertPath, peerInvite.tls_cert_pem, { mode: 0o644, force });
+    writeFileSafe(peerTlsCertPath, peerCertInfo.pem, { mode: 0o644, force });
 
     const tlsCfg = {
       key_path: path.join(dir, 'tls.key'),
@@ -554,14 +661,14 @@ export function setupPair(opts) {
     };
     if (hasPeerMonitor) {
       const monTlsCertPath = path.join(dir, 'monitor-tls.crt');
-      writeFileSafe(monTlsCertPath, peerInvite.monitor_cert_pem, { mode: 0o644, force });
+      writeFileSafe(monTlsCertPath, peerMonitorInfo.pem, { mode: 0o644, force });
       tlsCfg.monitor_cert_path = monTlsCertPath;
-      tlsCfg.monitor_fingerprint256 = certFingerprint256(peerInvite.monitor_cert_pem).fingerprint256;
+      tlsCfg.monitor_fingerprint256 = peerMonitorInfo.fingerprint256;
     }
 
     let copiedMonitorCa = false;
     if (fs.existsSync(path.join(monitorDir, 'monitor.crt'))) {
-      writeFileSafe(path.join(monitorDir, 'peer-tls.crt'), peerInvite.tls_cert_pem, { mode: 0o644, force: true });
+      writeFileSafe(path.join(monitorDir, 'peer-tls.crt'), peerCertInfo.pem, { mode: 0o644, force: true });
       copiedMonitorCa = true;
     }
 
@@ -618,9 +725,9 @@ export function setupPair(opts) {
 }
 
 export function setupInstallSystemd(opts) {
-  const dir = path.resolve(opts.dir && opts.dir !== true ? opts.dir : '/etc/qweave');
-  const appDir = path.resolve(opts['app-dir'] && opts['app-dir'] !== true ? opts['app-dir'] : '/opt/qweave');
-  const monitorDir = path.resolve(opts['monitor-dir'] && opts['monitor-dir'] !== true ? opts['monitor-dir'] : '/etc/qweave-mon');
+  const dir = assertSafeSystemdPath(opts.dir && opts.dir !== true ? opts.dir : '/etc/qweave', '--dir');
+  const appDir = assertSafeSystemdPath(opts['app-dir'] && opts['app-dir'] !== true ? opts['app-dir'] : '/opt/qweave', '--app-dir');
+  const monitorDir = assertSafeSystemdPath(opts['monitor-dir'] && opts['monitor-dir'] !== true ? opts['monitor-dir'] : '/etc/qweave-mon', '--monitor-dir');
   const outDir = opts['out-dir'] && opts['out-dir'] !== true ? path.resolve(opts['out-dir']) : null;
   const apply = Boolean(opts.apply);
 
@@ -639,18 +746,25 @@ export function setupInstallSystemd(opts) {
     }
   }
 
-  const cfgPath = path.join(dir, 'daemon.json');
+  const cfgPath = assertSafeSystemdPath(path.join(dir, 'daemon.json'), 'config path');
   const cfg = JSON.parse(readPrivateFileStrict(cfgPath, 'daemon.json'));
   const wgIface = String(cfg.wg_interface || 'wg-qweave');
   if (!WG_IFACE_RE.test(wgIface)) throw new Error(`Invalid wg_interface in daemon.json: "${wgIface}".`);
-  const pskDir = path.resolve(cfg.psk_dir || '/etc/wireguard/qweave-psk');
+  const pskDir = assertSafeSystemdPath(cfg.psk_dir || '/etc/wireguard/qweave-psk', 'psk_dir');
   const statePath = cfg.state_path && cfg.state_path !== false ? path.resolve(cfg.state_path) : '/var/lib/qweave/ratchet-state.enc.json';
-  const stateDir = path.dirname(statePath);
-  const statusSocketPath = cfg.status_socket_path ? path.resolve(cfg.status_socket_path) : '/run/qweave/status.sock';
+  const stateDir = assertSafeSystemdPath(path.dirname(statePath), 'state_dir');
+  const statusSocketPath = assertSafeSystemdPath(cfg.status_socket_path || '/run/qweave/status.sock', 'status_socket_path');
   const peerTunnelHost = opts['peer-tunnel-host'] && opts['peer-tunnel-host'] !== true
     ? assertValidHost(opts['peer-tunnel-host'], '--peer-tunnel-host')
     : null;
-  const withMonitor = Boolean(opts['with-monitor'] || peerTunnelHost || fs.existsSync(path.join(monitorDir, 'monitor.crt')));
+  const hasMonitorCert = fs.existsSync(path.join(monitorDir, 'monitor.crt'));
+  const withMonitor = Boolean(opts['with-monitor'] || hasMonitorCert);
+  if (peerTunnelHost && !withMonitor) {
+    throw new Error('--peer-tunnel-host requires --with-monitor or an existing monitor.crt in --monitor-dir.');
+  }
+  if (apply && withMonitor && !hasMonitorCert) {
+    throw new Error(`Monitor unit requested, but monitor.crt is missing in ${monitorDir}.`);
+  }
 
   const vpnUnit = [
     '[Unit]',
@@ -711,12 +825,9 @@ export function setupInstallSystemd(opts) {
   const files = { 'qweave-vpn.service': vpnUnit };
 
   if (withMonitor) {
-    const peerBase = String(cfg.peer_url || '').replace(/\/+$/, '');
+    const peerBase = normalizeHttpsPeerUrl(cfg.peer_url, 'daemon.json peer_url');
     const peerStatusUrl = `${peerBase}/qweave/v1/status`;
-    const peerFp = cfg.tls?.peer_fingerprint256 || '';
-    if (!peerBase.startsWith('https://') || normalizeFp(peerFp).length !== 64) {
-      throw new Error('daemon.json must contain https:// peer_url and valid tls.peer_fingerprint256 for monitor unit.');
-    }
+    const peerFp = formatColonFp(cfg.tls?.peer_fingerprint256, 'daemon.json tls.peer_fingerprint256');
     const pingArg = peerTunnelHost ? ` --ping-host ${peerTunnelHost} --ping-count 3` : '';
     const monUnit = [
       '[Unit]',
@@ -728,10 +839,12 @@ export function setupInstallSystemd(opts) {
       'TimeoutStartSec=45',
       'User=qweave-mon',
       'Group=qweave',
-      `ExecStart=/usr/bin/node --no-warnings=ExperimentalWarning ${appDir}/bin/qweave-monitor.mjs --local-socket ${statusSocketPath} --peer ${peerStatusUrl} --tls-cert ${monitorDir}/monitor.crt --tls-key ${monitorDir}/monitor.key --tls-ca ${monitorDir}/peer-tls.crt --tls-peer-fp ${peerFp}${pingArg} --max-stale-sec 300 --service qweave-vpn.service --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom`,
+      `ExecStart=/usr/bin/node --no-warnings=ExperimentalWarning ${appDir}/bin/qweave-monitor.mjs --local-socket ${statusSocketPath} --peer ${peerStatusUrl} --tls-cert ${monitorDir}/monitor.crt --tls-key ${monitorDir}/monitor.key --tls-ca ${monitorDir}/peer-tls.crt --tls-peer-fp ${peerFp}${pingArg} --max-stale-sec 600 --service qweave-vpn.service --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom`,
       'NoNewPrivileges=yes',
+      'RestrictSUIDSGID=yes',
       'ProtectSystem=strict',
       'PrivateTmp=yes',
+      'PrivateDevices=yes',
       'ProtectHome=yes',
       `InaccessiblePaths=-${dir} -/etc/wireguard`,
       'LogsDirectory=qweave',
@@ -742,7 +855,13 @@ export function setupInstallSystemd(opts) {
       'ProtectKernelModules=yes',
       'ProtectKernelLogs=yes',
       'ProtectControlGroups=yes',
+      'ProtectClock=yes',
+      'ProtectHostname=yes',
+      'RestrictNamespaces=yes',
+      'RestrictRealtime=yes',
       'LockPersonality=yes',
+      'SystemCallArchitectures=native',
+      'SystemCallFilter=@system-service',
       'LimitCORE=0',
       'UMask=0027',
       ''
@@ -792,6 +911,12 @@ export function setupInstallSystemd(opts) {
   }
 
   // --apply on Linux as root
+  assertSafeManagedDir(pskDir, 'psk_dir');
+  assertSafeManagedDir(stateDir, 'state_dir');
+  assertSafeManagedDir(dir, '--dir');
+  if (withMonitor && fs.existsSync(monitorDir)) {
+    assertSafeManagedDir(monitorDir, '--monitor-dir');
+  }
   try { execFileSync('id', ['-u', 'qweave'], { stdio: 'ignore' }); } catch {
     execFileSync('useradd', ['--system', '--no-create-home', '--shell', '/usr/sbin/nologin', 'qweave']);
   }
@@ -801,19 +926,28 @@ export function setupInstallSystemd(opts) {
     }
     execFileSync('usermod', ['-aG', 'qweave', 'qweave-mon']);
   }
-  if (fs.existsSync('/etc/wireguard')) {
-    execFileSync('chgrp', ['qweave', '/etc/wireguard']);
+  try {
+    const wgSt = fs.lstatSync('/etc/wireguard');
+    if (wgSt.isSymbolicLink() || !wgSt.isDirectory()) {
+      throw new Error('/etc/wireguard must be a real directory (not a symlink).');
+    }
+    execFileSync('chgrp', ['-h', 'qweave', '/etc/wireguard']);
     fs.chmodSync('/etc/wireguard', 0o710);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
   }
   fs.mkdirSync(pskDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  execFileSync('chown', ['qweave:qweave', pskDir, stateDir]);
+  assertSafeManagedDir(pskDir, 'psk_dir');
+  assertSafeManagedDir(stateDir, 'state_dir');
+  execFileSync('chown', ['-h', 'qweave:qweave', pskDir, stateDir]);
   fs.chmodSync(pskDir, 0o700);
   fs.chmodSync(stateDir, 0o700);
-  execFileSync('chown', ['-R', 'qweave:qweave', dir]);
+  execFileSync('chown', ['-R', '-h', '-P', 'qweave:qweave', dir]);
   fs.chmodSync(dir, 0o700);
   if (withMonitor && fs.existsSync(monitorDir)) {
-    execFileSync('chown', ['-R', 'qweave-mon:qweave', monitorDir]);
+    assertSafeManagedDir(monitorDir, '--monitor-dir');
+    execFileSync('chown', ['-R', '-h', '-P', 'qweave-mon:qweave', monitorDir]);
     fs.chmodSync(monitorDir, 0o750);
   }
   for (const [name, content] of Object.entries(files)) {
@@ -877,36 +1011,80 @@ export async function setupDoctor(opts) {
   }
 
   // 2. secret_perms & identity separation
+  let sec = null;
+  let peer = null;
   const secRes = checkPrivateFileNonThrowing(cfg.secret_path || '', 'secret_path');
   if (!secRes.ok) {
     add('secret_perms', false, secRes.detail);
   } else {
     try {
-      const sec = JSON.parse(secRes.content);
-      const peer = JSON.parse(fs.readFileSync(cfg.peer_public_path, 'utf8'));
-      const diffId = sec?.identity?.key_id && peer?.identity?.key_id && sec.identity.key_id !== peer.identity.key_id;
-      add('secret_perms', diffId, diffId ? '0600 secret, distinct peer identity' : 'local and peer identity key_id missing or identical');
-    } catch (err) {
-      add('secret_perms', false, `secret/peer parse error: ${err?.message || 'error'}`);
+      sec = JSON.parse(secRes.content);
+    } catch {
+      add('secret_perms', false, 'secret_path is not valid JSON');
     }
+    if (sec) {
+      try {
+        peer = JSON.parse(fs.readFileSync(cfg.peer_public_path, 'utf8'));
+      } catch {
+        add('secret_perms', false, 'peer_public_path unreadable or invalid JSON');
+      }
+    }
+    if (sec && peer) {
+      const secIdChk = validatePublicKeyDescriptor(sec?.identity);
+      const peerIdChk = validatePublicKeyDescriptor(peer?.identity);
+      if (!secIdChk.ok) {
+        add('secret_perms', false, `invalid local identity descriptor: ${secIdChk.error}`);
+      } else if (!peerIdChk.ok) {
+        add('secret_perms', false, `invalid peer identity descriptor: ${peerIdChk.error}`);
+      } else {
+        const diffId = sec.identity.key_id !== peer.identity.key_id;
+        add('secret_perms', diffId, diffId ? '0600 secret, valid distinct peer identity' : 'local and peer identity key_id are identical');
+      }
+    }
+  }
+
+  // 2b. root_secret & unsafe test flags
+  let rootBuf = null;
+  try {
+    if (!cfg.dry_run && (cfg.allow_unsafe_zero_root_for_test === true || cfg.allow_insecure_http_for_test === true)) {
+      throw new Error('unsafe test flags are forbidden when dry_run is false');
+    }
+    if (!cfg.root_secret_b64 || typeof cfg.root_secret_b64 !== 'string') {
+      throw new Error('root_secret_b64 is missing');
+    }
+    rootBuf = decodeBase64Strict(cfg.root_secret_b64.trim(), { label: 'root_secret_b64' });
+    if (rootBuf.length < 32) {
+      throw new Error('root_secret_b64 must decode to at least 32 bytes');
+    }
+    add('root_secret', true, `root_secret_b64 valid (${rootBuf.length}B), no unsafe flags`);
+  } catch (err) {
+    add('root_secret', false, err?.message || 'root_secret check failed');
+  } finally {
+    zeroize(rootBuf);
   }
 
   // 3. tls_config
   try {
     if (!cfg.tls) throw new Error('cfg.tls missing');
-    if (new URL(cfg.peer_url).protocol !== 'https:') throw new Error('peer_url is not https://');
+    normalizeHttpsPeerUrl(cfg.peer_url, 'peer_url');
     const keyChk = checkPrivateFileNonThrowing(cfg.tls.key_path, 'tls.key_path');
     if (!keyChk.ok) throw new Error(keyChk.detail);
     const localCert = certFingerprint256(fs.readFileSync(cfg.tls.cert_path, 'utf8'));
+    if (localCert.notYetValid) throw new Error('local tls.crt is not yet valid');
     if (localCert.daysRemaining !== null && localCert.daysRemaining <= 0) throw new Error('local tls.crt expired');
     const peerCert = certFingerprint256(fs.readFileSync(cfg.tls.peer_cert_path, 'utf8'));
+    if (peerCert.notYetValid) throw new Error('peer-tls.crt is not yet valid');
     if (peerCert.daysRemaining !== null && peerCert.daysRemaining <= 0) throw new Error('peer-tls.crt expired');
+    if (normalizeFp(localCert.fingerprint256) === normalizeFp(peerCert.fingerprint256)) {
+      throw new Error('local and peer TLS certificates are identical');
+    }
     if (normalizeFp(peerCert.fingerprint256) !== normalizeFp(cfg.tls.peer_fingerprint256)) {
       throw new Error('peer_fingerprint256 mismatch with peer_cert_path');
     }
     let detail = `TLS 1.3 mTLS pinned (local ${localCert.daysRemaining}d, peer ${peerCert.daysRemaining}d left)`;
     if (cfg.tls.monitor_cert_path || cfg.tls.monitor_fingerprint256) {
       const monCert = certFingerprint256(fs.readFileSync(cfg.tls.monitor_cert_path, 'utf8'));
+      if (monCert.notYetValid) throw new Error('monitor-tls.crt is not yet valid');
       if (monCert.daysRemaining !== null && monCert.daysRemaining <= 0) throw new Error('monitor-tls.crt expired');
       if (normalizeFp(monCert.fingerprint256) !== normalizeFp(cfg.tls.monitor_fingerprint256)) {
         throw new Error('monitor_fingerprint256 mismatch with monitor_cert_path');
@@ -920,14 +1098,28 @@ export async function setupDoctor(opts) {
 
   // 4. frame_and_sockets
   try {
-    const hqcOn = cfg.enable_hqc === true;
+    const hasHqcKeys = Boolean(
+      sec?.bootstrap?.B_map?.[HQC_128_NAME] &&
+      peer?.bootstrap_pub?.B_map?.[HQC_128_NAME]
+    );
+    if (cfg.enable_hqc === true && !hasHqcKeys) {
+      throw new Error(`enable_hqc is true, but ${HQC_128_NAME} bootstrap keys are missing`);
+    }
+    const hqcOn = cfg.enable_hqc === true || (cfg.enable_hqc !== false && hasHqcKeys);
     const minFrame = hqcOn ? HQC_WIRE_FRAME_BYTES : DEFAULT_WIRE_FRAME_BYTES;
     const fb = Number(cfg.frame_bytes ?? minFrame);
     if (!Number.isInteger(fb) || fb < minFrame || fb > 45000) {
       throw new Error(`invalid frame_bytes: ${fb} (require ${minFrame}..45000)`);
     }
     const admMode = assertValidSocketMode(cfg.admin_socket_mode, '0600', 'admin_socket_mode');
+    if ((parseInt(admMode, 8) & 0o077) !== 0) {
+      throw new Error(`admin_socket_mode must not grant group or world permissions (${admMode})`);
+    }
     const stMode = assertValidSocketMode(cfg.status_socket_mode, '0660', 'status_socket_mode');
+    if (cfg.admin_socket_path && cfg.status_socket_path &&
+        path.resolve(cfg.admin_socket_path) === path.resolve(cfg.status_socket_path)) {
+      throw new Error('admin_socket_path and status_socket_path must be distinct paths');
+    }
     add('frame_and_sockets', true, `frame=${fb}B hqc=${hqcOn} admin_mode=${admMode} status_mode=${stMode}`);
   } catch (err) {
     add('frame_and_sockets', false, err?.message || 'invalid frame/socket config');
@@ -935,26 +1127,32 @@ export async function setupDoctor(opts) {
 
   // 5. runtime_dirs
   try {
+    const euid = typeof process.geteuid === 'function' ? process.geteuid() : null;
+    const checkOwnedPrivateDir = (rawDir, label) => {
+      const resolved = path.resolve(rawDir);
+      const st = fs.lstatSync(resolved);
+      if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o077) !== 0) {
+        throw new Error(`${label} (${resolved}) must be a real directory with mode 0700`);
+      }
+      if (euid !== null && st.uid !== euid && st.uid !== 0) {
+        throw new Error(`${label} (${resolved}) owned by unexpected uid ${st.uid}`);
+      }
+    };
     const notes = [];
     if (!cfg.dry_run) {
       if (!resolveWgBin()) throw new Error('WireGuard binary (wg) not found');
-      const pskDir = cfg.psk_dir || '/etc/wireguard/qweave-psk';
-      const st = fs.lstatSync(pskDir);
-      if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o077) !== 0) {
-        throw new Error(`psk_dir (${pskDir}) must be a real directory with mode 0700`);
-      }
+      checkOwnedPrivateDir(cfg.psk_dir || '/etc/wireguard/qweave-psk', 'psk_dir');
       notes.push('wg ok, psk_dir 0700');
     } else {
       notes.push('dry_run mode');
     }
     if (cfg.state_path && cfg.state_path !== false) {
       const sDir = path.dirname(path.resolve(cfg.state_path));
-      if (fs.existsSync(sDir)) {
-        const st = fs.lstatSync(sDir);
-        if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o077) !== 0) {
-          throw new Error(`state_dir (${sDir}) must be a real directory with mode 0700`);
-        }
+      try {
+        checkOwnedPrivateDir(sDir, 'state_dir');
         notes.push('state_dir 0700');
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
       }
     }
     add('runtime_dirs', true, notes.join(', '));
@@ -968,11 +1166,41 @@ export async function setupDoctor(opts) {
     if (!sock) {
       add('live_socket', false, 'no status_socket_path or admin_socket_path configured');
     } else {
-      const res = await probeUnixStatus(sock);
-      const ok = res.status === 200 && res.data?.ok === true && res.data?.tls_mtls === true;
-      add('live_socket', ok, ok
-        ? `gen=${res.data.generation} tick=${res.data.tick} psk=${res.data.has_active_psk} mtls=true`
-        : `status=${res.status} err=${res.error || 'unhealthy'}`);
+      try {
+        if (cfg.admin_socket_path) {
+          try {
+            const st = fs.lstatSync(path.resolve(cfg.admin_socket_path));
+            if (st.isSymbolicLink() || !st.isSocket()) {
+              throw new Error('admin_socket_path is not a real socket');
+            }
+            if ((st.mode & 0o077) !== 0) {
+              throw new Error(`admin_socket_path mode ${(st.mode & 0o777).toString(8)} too open (require 0600)`);
+            }
+          } catch (err) {
+            if (err?.code !== 'ENOENT') throw err;
+          }
+        }
+        if (cfg.status_socket_path) {
+          try {
+            const st = fs.lstatSync(path.resolve(cfg.status_socket_path));
+            if (st.isSymbolicLink() || !st.isSocket()) {
+              throw new Error('status_socket_path is not a real socket');
+            }
+            if ((st.mode & 0o007) !== 0) {
+              throw new Error(`status_socket_path mode ${(st.mode & 0o777).toString(8)} grants world permissions`);
+            }
+          } catch (err) {
+            if (err?.code !== 'ENOENT') throw err;
+          }
+        }
+        const res = await probeUnixStatus(sock);
+        const ok = res.status === 200 && res.data?.ok === true && res.data?.tls_mtls === true;
+        add('live_socket', ok, ok
+          ? `gen=${res.data.generation} tick=${res.data.tick} psk=${res.data.has_active_psk} mtls=true`
+          : `status=${res.status} err=${res.error || 'unhealthy'}`);
+      } catch (err) {
+        add('live_socket', false, err?.message || 'live_socket check failed');
+      }
     }
   }
 

@@ -1,4 +1,4 @@
-# Q Weave (`v0.3.2`) — Universal Post-Quantum WireGuard PSK Ratchet
+# Q Weave (`v0.3.3`) — Universal Post-Quantum WireGuard PSK Ratchet
 
 **A standalone, perpetual staggered-offset post-quantum `PresharedKey` (256-bit) ratchet for WireGuard — zero hard reset dips, zero data-plane packet overhead, and out-of-band TLS 1.3 mTLS control.**
 

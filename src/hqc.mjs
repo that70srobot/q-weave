@@ -23,14 +23,24 @@ export const HQC_128_SS_BYTES = 64;
 // 24 KB uniform frame gives > 4 KB headroom even for 4-suite RATCHET_RESYNC_CHALLENGE
 export const HQC_WIRE_FRAME_BYTES = 24576;
 
+export async function isHqcAvailable() {
+  try {
+    await import('@oqs/liboqs-js/kem');
+    return true;
+  } catch (err) {
+    if (err?.code === 'ERR_MODULE_NOT_FOUND') return false;
+    throw err;
+  }
+}
+
 /**
  * Creates a hybrid classical X25519 + NIST code-based HQC-128 KEM provider
  * backed by @oqs/liboqs-js WebAssembly (Hamming Quasi-Cyclic codes, non-lattice PQ math).
  */
-export async function createHybridX25519Hqc128Provider() {
+export async function createHybridX25519Hqc128Provider({ loader = () => import('@oqs/liboqs-js/kem') } = {}) {
   let createHQC128;
   try {
-    ({ createHQC128 } = await import('@oqs/liboqs-js/kem'));
+    ({ createHQC128 } = await loader());
   } catch (err) {
     if (err?.code === 'ERR_MODULE_NOT_FOUND') {
       throw new Error('X25519+HQC-128 requires optional dependency @oqs/liboqs-js@0.15.1. Run: npm install @oqs/liboqs-js@0.15.1');
@@ -123,7 +133,7 @@ export async function createHybridX25519Hqc128Provider() {
         if (xSs.every((b) => b === 0)) {
           throw new Error('Rejected all-zero X25519 shared secret.');
         }
-        const enc = hqc.encapsulate(new Uint8Array(hqcPub));
+        const enc = hqc.encapsulate(asUint8View(hqcPub));
         hqcSs = enc.sharedSecret;
         const hqcCtBuf = Buffer.from(enc.ciphertext);
         if (hqcCtBuf.length !== HQC_128_CT_BYTES || hqcSs.length !== HQC_128_SS_BYTES) {
@@ -180,7 +190,21 @@ export async function createHybridX25519Hqc128Provider() {
         if (xSs.every((b) => b === 0)) {
           throw new Error('Rejected all-zero X25519 shared secret.');
         }
-        hqcSs = hqc.decapsulate(new Uint8Array(hqcCt), new Uint8Array(hqcSec));
+        try {
+          hqcSs = hqc.decapsulate(asUint8View(hqcCt), asUint8View(hqcSec));
+        } catch (err) {
+          if (err?.name === 'LibOQSOperationError' || /Decapsulation failed/i.test(String(err?.message || ''))) {
+            // Deterministic FO-style implicit rejection matches ML-KEM semantics
+            hqcSs = hkdfSha384(
+              hqcSec,
+              Buffer.alloc(48),
+              `tptp/1.0|hqc128-implicit-reject|${sha384Hex(lengthPrefixedConcat([hqcCt, hqcPub]))}`,
+              HQC_128_SS_BYTES
+            );
+          } else {
+            throw err;
+          }
+        }
         if (hqcSs.length !== HQC_128_SS_BYTES) {
           throw new Error('Unexpected HQC-128 decapsulate output length.');
         }

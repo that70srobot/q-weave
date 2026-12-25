@@ -267,3 +267,170 @@ test('qweave-wg setup CLI: init -> pair -> install-systemd -> doctor -> live mTL
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('qweave-wg setup security hardening regressions', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qweave-setup-sec-'));
+  fs.chmodSync(tmpDir, 0o700);
+  const dirA = path.join(tmpDir, 'peer-a');
+  const dirB = path.join(tmpDir, 'peer-b');
+  const unitsDir = path.join(tmpDir, 'units');
+  const rootSecretFile = path.join(tmpDir, 'shared.root');
+
+  try {
+    const portA = await getFreePort();
+    const portB = await getFreePort();
+
+    runCli([
+      'setup', 'init',
+      '--dir', dirA,
+      '--signer', 'node:sec-a',
+      '--role', 'initiator',
+      '--listen-host', '127.0.0.1',
+      '--listen-port', String(portA)
+    ]);
+    runCli([
+      'setup', 'init',
+      '--dir', dirB,
+      '--signer', 'node:sec-b',
+      '--role', 'responder',
+      '--listen-host', '127.0.0.1',
+      '--listen-port', String(portB)
+    ]);
+
+    // 1. setup pair rejects multi-PEM cert smuggling
+    const invA = JSON.parse(fs.readFileSync(path.join(dirA, 'invite.pub.json'), 'utf8'));
+    const invB = JSON.parse(fs.readFileSync(path.join(dirB, 'invite.pub.json'), 'utf8'));
+    const smuggledInvPath = path.join(tmpDir, 'smuggled-invite.json');
+    fs.writeFileSync(smuggledInvPath, JSON.stringify({
+      ...invB,
+      tls_cert_pem: `${invB.tls_cert_pem}\n${invA.tls_cert_pem}`
+    }));
+    runCliExpectFail([
+      'setup', 'pair',
+      '--dir', dirA,
+      '--peer-invite', smuggledInvPath,
+      '--session-id', 'sess-sec',
+      '--generate-root-secret', path.join(tmpDir, 'smuggled.root'),
+      '--dry-run'
+    ]);
+
+    // Valid pair on A (without monitor cert)
+    runCli([
+      'setup', 'pair',
+      '--dir', dirA,
+      '--peer-invite', path.join(dirB, 'invite.pub.json'),
+      '--session-id', 'sess-sec',
+      '--generate-root-secret', rootSecretFile,
+      '--admin-socket', path.join(tmpDir, 'admin.sock'),
+      '--status-socket', path.join(tmpDir, 'status.sock'),
+      '--dry-run'
+    ]);
+
+    const cfgPath = path.join(dirA, 'daemon.json');
+    const baseCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const writeCfg = (patch) => {
+      fs.writeFileSync(cfgPath, JSON.stringify({ ...baseCfg, ...patch }, null, 2), { mode: 0o600 });
+      fs.chmodSync(cfgPath, 0o600);
+    };
+
+    // 2. setup install-systemd rejections
+    // --peer-tunnel-host without --with-monitor or monitor.crt
+    runCliExpectFail([
+      'setup', 'install-systemd',
+      '--dir', dirA,
+      '--monitor-dir', path.join(tmpDir, 'no-mon'),
+      '--peer-tunnel-host', '127.0.0.1',
+      '--out-dir', unitsDir
+    ]);
+
+    // IPv6 zone ID in --peer-tunnel-host
+    runCliExpectFail([
+      'setup', 'install-systemd',
+      '--dir', dirA,
+      '--with-monitor',
+      '--monitor-dir', path.join(tmpDir, 'no-mon'),
+      '--peer-tunnel-host', 'fe80::1%eth0',
+      '--out-dir', unitsDir
+    ]);
+
+    // newline/space injection in daemon.json peer_url
+    writeCfg({ peer_url: `https://127.0.0.1:${portB}/x\nUser=root` });
+    runCliExpectFail([
+      'setup', 'install-systemd',
+      '--dir', dirA,
+      '--with-monitor',
+      '--monitor-dir', path.join(tmpDir, 'no-mon'),
+      '--out-dir', unitsDir
+    ]);
+    writeCfg({ peer_url: `https://127.0.0.1:${portB}/x --evil` });
+    runCliExpectFail([
+      'setup', 'install-systemd',
+      '--dir', dirA,
+      '--with-monitor',
+      '--monitor-dir', path.join(tmpDir, 'no-mon'),
+      '--out-dir', unitsDir
+    ]);
+
+    // injected tokens/newlines in daemon.json tls.peer_fingerprint256
+    writeCfg({
+      tls: {
+        ...baseCfg.tls,
+        peer_fingerprint256: `${baseCfg.tls.peer_fingerprint256} --evil\nUser=root`
+      }
+    });
+    runCliExpectFail([
+      'setup', 'install-systemd',
+      '--dir', dirA,
+      '--with-monitor',
+      '--monitor-dir', path.join(tmpDir, 'no-mon'),
+      '--out-dir', unitsDir
+    ]);
+
+    // unsafe path (spaces or %) in state_path
+    writeCfg({ state_path: path.join(tmpDir, 'bad dir', 'state.json') });
+    runCliExpectFail([
+      'setup', 'install-systemd',
+      '--dir', dirA,
+      '--out-dir', unitsDir
+    ]);
+    writeCfg({ state_path: path.join(tmpDir, 'bad%n', 'state.json') });
+    runCliExpectFail([
+      'setup', 'install-systemd',
+      '--dir', dirA,
+      '--out-dir', unitsDir
+    ]);
+
+    // 3. setup doctor rejections
+    // admin_socket_mode: "0660"
+    writeCfg({ admin_socket_mode: '0660' });
+    runCliExpectFail(['setup', 'doctor', '--dir', dirA]);
+
+    // admin_socket_path === status_socket_path
+    const sameSock = path.join(tmpDir, 'same.sock');
+    writeCfg({ admin_socket_path: sameSock, status_socket_path: sameSock });
+    runCliExpectFail(['setup', 'doctor', '--dir', dirA]);
+
+    // dangling symlink state_dir
+    const danglingLink = path.join(tmpDir, 'dangling-state-dir');
+    fs.symlinkSync(path.join(tmpDir, 'does-not-exist-target'), danglingLink);
+    writeCfg({ state_path: path.join(danglingLink, 'ratchet-state.enc.json') });
+    runCliExpectFail(['setup', 'doctor', '--dir', dirA]);
+
+    // enable_hqc: true when HQC bootstrap keys are absent
+    writeCfg({ enable_hqc: true });
+    runCliExpectFail(['setup', 'doctor', '--dir', dirA]);
+
+    // missing and short root_secret_b64
+    writeCfg({ root_secret_b64: undefined });
+    runCliExpectFail(['setup', 'doctor', '--dir', dirA]);
+    writeCfg({ root_secret_b64: Buffer.alloc(16, 1).toString('base64') });
+    runCliExpectFail(['setup', 'doctor', '--dir', dirA]);
+
+    // restore clean config -> doctor passes
+    writeCfg({});
+    const cleanDoc = JSON.parse(runCli(['setup', 'doctor', '--dir', dirA]));
+    assert.equal(cleanDoc.ok, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
