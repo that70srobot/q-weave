@@ -4,6 +4,7 @@
 
 - **Portal & Architecture:** https://superstack.solutions/qweave
 - **Wire & Security Spec:** [schemas/RATCHET_v0.2.md](schemas/RATCHET_v0.2.md)
+- **End-to-End Defense-in-Depth & `v0.4` Plan:** [schemas/END_TO_END_PLAN_v0.4.md](schemas/END_TO_END_PLAN_v0.4.md)
 - **GitHub Releases:** https://github.com/that70srobot/q-weave/releases
 - **StackChain Sovereign Git Mirror:** https://stackchain.net/#repos (`https://stackchain.net/repos/q-weave.git`)
 
@@ -54,6 +55,15 @@ qweave-wg setup install-systemd --peer-tunnel-host <tunnel-host-b> --apply
 qweave-wg setup doctor --live
 ```
 
+## End-to-End Defense-in-Depth & `v0.4` Plan
+
+Q Weave protects the wire; full system resilience pairs it with four architectural pillars documented in [schemas/END_TO_END_PLAN_v0.4.md](schemas/END_TO_END_PLAN_v0.4.md):
+
+1. **Inner Payload Blindness (`AES-256-GCM`):** Encrypt at `source-app`, decrypt exclusively at `dest-app` — intermediate VPN routers never hold payload decryption keys.
+2. **Pre-Paired Standby Failover & In-Band Control (`v0.4`):** Independent primary/standby router pairings, make-before-break switchover, and steady-state in-band control with a dual-gated, resync-only OOB fallback.
+3. **Revoke → Clean OS Rebuild → Local-Only Keygen → OOB Verify:** Immediately delete compromised peer credentials everywhere, wipe/reinstall the OS, generate fresh private keys locally on the rebuilt host, and verify its public key fingerprint out-of-band before re-adding as standby.
+4. **Post-Lattice Crypto Agility:** Already pairs lattice `ML-KEM` with code-based `X25519+HQC-128`; `v0.4` adds hash-based `SLH-DSA` (FIPS 205) alongside `ML-DSA-65`.
+
 ## License
 
-Apache License 2.0 — Copyright 2026 SuperStack Solutions, LLC. See [LICENSE](LICENSE).
+Apache License 2.0 — Copyright 2026 Phemister LLC. See [LICENSE](LICENSE).
