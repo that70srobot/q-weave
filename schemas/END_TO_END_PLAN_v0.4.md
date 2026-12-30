@@ -57,6 +57,7 @@ When a router suffers a confirmed or suspected `root` compromise, file restorati
 
 - **Key exchange (already live in `v0.3.3`):** Q Weave avoids a lattice-only single point of failure by interleaving lattice-based **`ML-KEM-768` / `ML-KEM-1024` (FIPS 203)** with code-based **`X25519+HQC-128`** across every cycle.
 - **Signatures & authentication (`v0.4` planned):** Add hash-based **`SLH-DSA` (FIPS 205)** as a non-lattice signing suite alongside `ML-DSA-65` (FIPS 204), so neither key agreement nor inner authentication relies exclusively on lattice math.
+- **Optional Hardware QKD / HSM Entropy (`ETSI GS QKD 014`, `v0.4` plugin):** Because Q Weave's Layer B uses a pluggable provider interface, regulated or critical-infrastructure operators who already deploy dedicated fiber QKD appliances or HSMs can mix ETSI GS QKD 014 keys directly into Q Weave's `HKDF-SHA-384` ratchet alongside `ML-KEM` and `HQC-128` — while standard deployments get zero-hardware, zero-data-plane-overhead multi-family PQC on any two Linux hosts.
 - **Ongoing crypto inventory:** Track and rotate classical host boundaries (SSH keys, outer mTLS `P-384` certificates, Secure Boot / firmware signatures) as post-quantum OS tooling matures.
 
 ---
